@@ -102,7 +102,7 @@ mod jit_guard {
             // savemask = 0 avoids a sigprocmask syscall on every JIT block entry;
             // host_signal_handler explicitly unblocks the caught signal before siglongjmp.
             if unsafe { sigsetjmp(buf_ptr, 0) } == 0 {
-                let res = unsafe { jit_fn(cpu, mem_base) };
+                let res = unsafe { super::invoke_a64_jit_with_nzcv(jit_fn, cpu, mem_base) };
                 g.active.set(false);
                 Ok(res)
             } else {
@@ -119,6 +119,34 @@ mod jit_guard {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn invoke_a64_jit_with_nzcv(
+    jit_fn: unsafe extern "C" fn(*mut CpuState, *mut u8) -> u64,
+    cpu: *mut CpuState,
+    mem_base: *mut u8,
+) -> u64 {
+    let cpsr_nzcv = if !cpu.is_null() {
+        unsafe { ((*cpu).cpsr.bits() as u64) & 0xF000_0000 }
+    } else {
+        0
+    };
+    let res: u64;
+    unsafe {
+        std::arch::asm!(
+            "msr nzcv, x10",
+            "blr x9",
+            in("x9") jit_fn as usize,
+            in("x10") cpsr_nzcv,
+            in("x0") cpu,
+            in("x1") mem_base,
+            lateout("x0") res,
+            clobber_abi("C"),
+        );
+    }
+    res
+}
+
 /// Executes compiled AArch64 JIT code under a hardware fault guard.
 ///
 /// On Android AArch64, traps occurring inside the guest arena during JIT execution
@@ -133,10 +161,13 @@ pub unsafe fn invoke_jit_guarded(
     {
         unsafe { jit_guard::invoke_jit_guarded(jit_fn, cpu, mem_base) }
     }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "android")))]
+    #[cfg(all(target_arch = "aarch64", not(target_os = "android")))]
     {
-        let _ = cpu;
-        Ok(unsafe { jit_fn(std::ptr::null_mut(), mem_base) })
+        Ok(unsafe { invoke_a64_jit_with_nzcv(jit_fn, cpu, mem_base) })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        Ok(unsafe { jit_fn(cpu, mem_base) })
     }
 }
 
@@ -302,6 +333,26 @@ impl SignalManager {
 
     pub fn is_installed(&self) -> bool {
         self.handlers_installed
+    }
+}
+
+/// Ensures the calling thread has an alternate POSIX signal stack registered
+/// when host signal handling is active.
+pub fn ensure_thread_alt_stack() {
+    #[cfg(unix)]
+    if SIGNAL_HANDLERS_ACTIVE.load(Ordering::Acquire) {
+        use libc::{sigaltstack, stack_t, c_void, SIGSTKSZ, SS_DISABLE};
+        unsafe {
+            let mut cur: stack_t = std::mem::zeroed();
+            if sigaltstack(std::ptr::null(), &mut cur) == 0 && (cur.ss_flags & SS_DISABLE) != 0 {
+                let mut alt_stack: stack_t = std::mem::zeroed();
+                let stack_storage = Box::leak(vec![0u8; SIGSTKSZ * 2].into_boxed_slice());
+                alt_stack.ss_sp = stack_storage.as_mut_ptr() as *mut c_void;
+                alt_stack.ss_size = stack_storage.len();
+                alt_stack.ss_flags = 0;
+                let _ = sigaltstack(&alt_stack, std::ptr::null_mut());
+            }
+        }
     }
 }
 
@@ -946,7 +997,6 @@ extern "C" fn host_signal_handler(sig: libc::c_int, info: *mut libc::siginfo_t, 
         FASTMEM_FAULT_ADDR.store(guest_offset as u64, Ordering::Release);
         FASTMEM_FAULT_SIG.store(sig as u32, Ordering::Release);
         FASTMEM_FAULT_PENDING.store(true, Ordering::Release);
-        return;
     }
 
     if PREV_HANDLERS_READY.load(Ordering::Acquire) {

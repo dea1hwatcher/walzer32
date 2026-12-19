@@ -119,6 +119,12 @@ impl JitPage {
         })
     }
 
+    /// Base of the executable mapping (diagnostics).
+    #[inline(always)]
+    pub fn rx_base(&self) -> *const u8 {
+        self.rx_ptr as *const u8
+    }
+
     /// Checks if the given executable host code pointer resides within this page
     #[inline(always)]
     pub fn contains_rx_ptr(&self, ptr: *const u8) -> bool {
@@ -330,6 +336,11 @@ impl JitPage {
     }
 
     #[inline(always)]
+    pub fn rx_base(&self) -> *const u8 {
+        self.rx_ptr as *const u8
+    }
+
+    #[inline(always)]
     pub fn contains_rx_ptr(&self, ptr: *const u8) -> bool {
         let p = ptr as usize;
         let start = self.rx_ptr as usize;
@@ -508,6 +519,347 @@ pub fn flush_icache(_ptr: *mut u8, _len: usize) {
 /// Stub for Windows build (dev host only; real flush happens via FlushInstructionCache on AArch64 Windows).
 #[cfg(windows)]
 pub fn flush_icache(_ptr: *mut u8, _len: usize) {}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// JitRegion — one large contiguous executable mapping for the whole JIT pool
+// ──────────────────────────────────────────────────────────────────────────────
+//
+// AArch64 direct branches encode a PC-relative offset (`B` reaches +/-128 MB,
+// `B.cond` +/-1 MB). Handing out one `mmap` per 64 KB page scatters the code
+// across the whole address space, so almost no block pair can be chained.
+// `JitRegion` reserves one contiguous range up front and hands slices of it
+// to the pool: every block then lives within branch range of every other.
+
+#[cfg(unix)]
+pub struct JitRegion {
+    /// Executable mapping (PROT_READ | PROT_EXEC), contiguous.
+    rx_base: *mut u8,
+    /// Writable alias of the same bytes (separate address unless single-mapped).
+    rw_base: *mut u8,
+    size: usize,
+    dual_mapped: bool,
+}
+
+#[cfg(unix)]
+unsafe impl Send for JitRegion {}
+#[cfg(unix)]
+unsafe impl Sync for JitRegion {}
+
+#[cfg(unix)]
+impl JitRegion {
+    /// Reserves a contiguous RWX-capable region. Dual mapping is used when
+    /// `memfd_create` is available (Android/Linux); otherwise the region is a
+    /// single anonymous RW mapping whose pages are switched to RX on commit.
+    pub fn allocate(size: usize) -> std::io::Result<Self> {
+        use libc::{
+            MAP_ANONYMOUS, MAP_FAILED, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED,
+            PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, mmap, munmap,
+        };
+        let size = align_up(size.max(PAGE_SIZE), PAGE_SIZE);
+
+        let memfd = unsafe {
+            libc::syscall(libc::SYS_memfd_create, c"walzer32_jit".as_ptr(), libc::MFD_CLOEXEC) as i32
+        };
+        if memfd >= 0 {
+            if unsafe { libc::ftruncate(memfd, size as libc::off_t) } == 0 {
+                // Reserve the address range first, then map the executable alias
+                // over it so that all RX pages stay contiguous.
+                let reserved = unsafe {
+                    mmap(
+                        std::ptr::null_mut(),
+                        size,
+                        PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                        -1,
+                        0,
+                    )
+                };
+                if reserved != MAP_FAILED {
+                    let rx = unsafe {
+                        mmap(
+                            reserved,
+                            size,
+                            PROT_READ | PROT_EXEC,
+                            MAP_SHARED | MAP_FIXED,
+                            memfd,
+                            0,
+                        )
+                    };
+                    if rx != MAP_FAILED {
+                        let rw = unsafe {
+                            mmap(
+                                std::ptr::null_mut(),
+                                size,
+                                PROT_READ | PROT_WRITE,
+                                MAP_SHARED,
+                                memfd,
+                                0,
+                            )
+                        };
+                        if rw != MAP_FAILED {
+                            unsafe { libc::close(memfd) };
+                            return Ok(Self {
+                                rx_base: rx as *mut u8,
+                                rw_base: rw as *mut u8,
+                                size,
+                                dual_mapped: true,
+                            });
+                        }
+                        unsafe { munmap(rx, size) };
+                    } else {
+                        unsafe { munmap(reserved, size) };
+                    }
+                }
+            }
+            unsafe { libc::close(memfd) };
+        }
+
+        // Fallback: a single anonymous mapping, committed to RX per page.
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if ptr == MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            rx_base: ptr as *mut u8,
+            rw_base: ptr as *mut u8,
+            size,
+            dual_mapped: false,
+        })
+    }
+
+    #[inline(always)]
+    pub fn rx_base(&self) -> *const u8 {
+        self.rx_base as *const u8
+    }
+
+    #[inline(always)]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    #[inline(always)]
+    pub fn is_dual_mapped(&self) -> bool {
+        self.dual_mapped
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, rx_ptr: *const u8) -> bool {
+        let p = rx_ptr as usize;
+        let base = self.rx_base as usize;
+        p >= base && p < base + self.size
+    }
+
+    /// Copies `code` to `offset` through the writable alias and flushes the
+    /// instruction cache for the executable alias. The caller guarantees the
+    /// range is unused and that no thread executes it yet.
+    pub fn write_at(&mut self, offset: usize, code: &[u8]) -> bool {
+        if offset.checked_add(code.len()).is_none_or(|end| end > self.size) {
+            return false;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(code.as_ptr(), self.rw_base.add(offset), code.len());
+        }
+        #[cfg(target_arch = "aarch64")]
+        flush_icache(unsafe { self.rx_base.add(offset) }, code.len());
+        true
+    }
+
+    /// Patches `len` bytes at `rx_ptr + byte_offset`.
+    ///
+    /// # Safety
+    /// `rx_ptr` must point into this region and the caller must hold the pool lock.
+    pub unsafe fn patch_bytes(
+        &self,
+        rx_ptr: *const u8,
+        byte_offset: usize,
+        len: usize,
+        patch_fn: impl FnOnce(&mut [u8]),
+    ) -> bool {
+        if !self.contains(rx_ptr) {
+            return false;
+        }
+        let offset = (rx_ptr as usize - self.rx_base as usize) + byte_offset;
+        if offset.checked_add(len).is_none_or(|end| end > self.size) {
+            return false;
+        }
+        if self.dual_mapped {
+            let dest = unsafe { self.rw_base.add(offset) };
+            unsafe { patch_fn(std::slice::from_raw_parts_mut(dest, len)) };
+            flush_icache(unsafe { self.rx_base.add(offset) }, len);
+            true
+        } else {
+            let target = self.rx_base as usize + offset;
+            let page_start = target & !(PAGE_SIZE - 1);
+            let page_end = align_up(target + len, PAGE_SIZE);
+            let ok = unsafe {
+                libc::mprotect(
+                    page_start as *mut libc::c_void,
+                    page_end - page_start,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                )
+            };
+            if ok != 0 {
+                return false;
+            }
+            unsafe {
+                let dest = self.rw_base.add(offset);
+                patch_fn(std::slice::from_raw_parts_mut(dest, len));
+                libc::mprotect(
+                    page_start as *mut libc::c_void,
+                    page_end - page_start,
+                    libc::PROT_READ | libc::PROT_EXEC,
+                );
+            }
+            flush_icache(unsafe { self.rx_base.add(offset) }, len);
+            true
+        }
+    }
+
+    /// Switches the first `used` bytes to executable permissions. No-op for
+    /// dual-mapped regions, whose RX alias is executable from the start.
+    pub fn commit_range(&self, used: usize) -> std::io::Result<()> {
+        if self.dual_mapped || used == 0 {
+            return Ok(());
+        }
+        let len = align_up(used, PAGE_SIZE).min(self.size);
+        let ok = unsafe {
+            libc::mprotect(
+                self.rx_base as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_EXEC,
+            )
+        };
+        if ok != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for JitRegion {
+    fn drop(&mut self) {
+        unsafe {
+            if self.dual_mapped {
+                libc::munmap(self.rw_base as *mut libc::c_void, self.size);
+            }
+            libc::munmap(self.rx_base as *mut libc::c_void, self.size);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct JitRegion {
+    base: *mut u8,
+    size: usize,
+}
+
+#[cfg(windows)]
+unsafe impl Send for JitRegion {}
+#[cfg(windows)]
+unsafe impl Sync for JitRegion {}
+
+#[cfg(windows)]
+impl JitRegion {
+    pub fn allocate(size: usize) -> std::io::Result<Self> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        };
+        let size = align_up(size.max(PAGE_SIZE), PAGE_SIZE);
+        let ptr = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                size,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        if ptr.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self { base: ptr as *mut u8, size })
+    }
+
+    #[inline(always)]
+    pub fn rx_base(&self) -> *const u8 {
+        self.base as *const u8
+    }
+
+    #[inline(always)]
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    #[inline(always)]
+    pub fn is_dual_mapped(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, rx_ptr: *const u8) -> bool {
+        let p = rx_ptr as usize;
+        let base = self.base as usize;
+        p >= base && p < base + self.size
+    }
+
+    pub fn write_at(&mut self, offset: usize, code: &[u8]) -> bool {
+        if offset.checked_add(code.len()).is_none_or(|end| end > self.size) {
+            return false;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), self.base.add(offset), code.len());
+        }
+        true
+    }
+
+    /// # Safety
+    /// `rx_ptr` must point into this region and the caller must hold the pool lock.
+    pub unsafe fn patch_bytes(
+        &self,
+        rx_ptr: *const u8,
+        byte_offset: usize,
+        len: usize,
+        patch_fn: impl FnOnce(&mut [u8]),
+    ) -> bool {
+        if !self.contains(rx_ptr) {
+            return false;
+        }
+        let offset = (rx_ptr as usize - self.base as usize) + byte_offset;
+        if offset.checked_add(len).is_none_or(|end| end > self.size) {
+            return false;
+        }
+        unsafe {
+            let dest = self.base.add(offset);
+            patch_fn(std::slice::from_raw_parts_mut(dest, len));
+        }
+        true
+    }
+
+    pub fn commit_range(&self, _used: usize) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JitRegion {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            unsafe {
+                VirtualFree(self.base as *mut _, 0, MEM_RELEASE);
+            }
+        }
+    }
+}
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Tests
