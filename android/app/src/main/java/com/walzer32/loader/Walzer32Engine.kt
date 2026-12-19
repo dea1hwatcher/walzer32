@@ -84,6 +84,18 @@ object Walzer32Engine {
      */
     external fun nativeKeyEvent(action: Int, keyCode: Int): Int
 
+    external fun nativeGetTelemetryHud(): String
+    external fun nativeGetTelemetryJson(): String
+    external fun nativeGenerateTombstone(): String
+    external fun nativeRenderAudioPcm(outBuf: ShortArray, maxSamples: Int): Int
+    external fun nativeSetAotCacheDir(dirPath: String): Int
+    external fun nativePrecompileLibrary(name: String, maxBlocks: Int): Int
+    external fun nativeMountObb(packageName: String, version: Int, obbBytes: ByteArray): Int
+    external fun nativeMountPatchObb(packageName: String, version: Int, obbBytes: ByteArray): Int
+    external fun nativeMountAppDataDir(packageName: String): Int
+    external fun nativeSetSystemProperty(name: String, value: String): Int
+    external fun nativeLoadSilenceConfig(config: String): Int
+
     /**
      * High-level loader helper: loads a 32-bit .so from assets or file and resolves entry point.
      */
