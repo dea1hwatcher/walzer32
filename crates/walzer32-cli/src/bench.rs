@@ -6,13 +6,9 @@
 ///   - JIT cache hit ratios and block chaining efficiency
 ///   - Memory throughput and allocation overhead
 
+use crate::runtime::LoadedGuestRuntime;
 use std::time::Instant;
-use walzer32_bridge::{
-    invoke_guest_full, invoke_jni_onload, BionicBridge, GlesBridge, JniBridge,
-};
-use walzer32_core::{FlatMemory, GuestAddr};
-use walzer32_elf::{CompositeResolver, ElfLoader};
-use walzer32_rt::DbtEngine;
+use walzer32_bridge::{invoke_guest_full, invoke_jni_onload};
 
 #[allow(dead_code)]
 pub struct BenchmarkResult {
@@ -36,49 +32,16 @@ pub fn run_benchmark(
     println!("=== Walzer32 DBT Benchmark & Profiler: {} ===", path);
     println!("Benchmark Iterations: {}", iterations);
 
-    // 1. Setup Guest Arena
-    let memory_base = GuestAddr::new(0x2000_0000);
-    let memory_size = 128 * 1024 * 1024;
-    let mut mem = FlatMemory::new(memory_base, memory_size);
+    let mut runtime = LoadedGuestRuntime::load(data, Some(path), false, true)?;
+    runtime.run_constructors(false)?;
 
-    let bionic_base = GuestAddr::new(0x2700_0000);
-    let heap_base = GuestAddr::new(0x2710_0000);
-    let mut bionic = BionicBridge::new(bionic_base, heap_base, 8 * 1024 * 1024);
-    bionic.install_stubs(&mut mem)?;
-
-    let jni_base = GuestAddr::new(0x2705_0000);
-    let mut jni = JniBridge::new(jni_base);
-    jni.install(&mut mem)?;
-
-    let gles_base = GuestAddr::new(0x2708_0000);
-    let gles_heap = GuestAddr::new(0x2709_0000);
-    let mut gles = GlesBridge::new(gles_base, gles_heap);
-    gles.install_stubs(&mut mem)?;
-
-    let resolver = CompositeResolver::new().with(&bionic).with(&gles);
-    let load_base = GuestAddr::new(0x2000_0000);
-    let lib = ElfLoader::load(data, load_base, &mut mem, &resolver)?;
-
-    let mut engine = DbtEngine::new(mem);
-    engine.cpu.set_sp(0x27FF_F000);
-
-    // If a persistent AOT translation cache exists, pre-load all blocks for zero cold-start latency
-    let default_cache_path = format!("{path}.walzer32_cache");
-    if std::path::Path::new(&default_cache_path).exists() {
-        let hash = walzer32_rt::calculate_sha256(data);
-        match engine.load_aot_cache_file(&default_cache_path, Some(&hash)) {
-            Ok(count) => println!("Preloaded {} AOT blocks from disk cache ({})", count, default_cache_path),
-            Err(e) => eprintln!("Warning: failed to load AOT cache: {}", e),
-        }
-    }
-
-    // Constructors
-    if let Some(init) = lib.init_func {
-        invoke_guest_full(&mut engine, &mut bionic, &mut jni, Some(&mut gles), init, &[])?;
-    }
-    for &ctor in &lib.init_array {
-        invoke_guest_full(&mut engine, &mut bionic, &mut jni, Some(&mut gles), ctor, &[])?;
-    }
+    let LoadedGuestRuntime {
+        mut bionic,
+        mut jni,
+        mut gles,
+        lib,
+        mut engine,
+    } = runtime;
 
     // Resolve target
     let func_name = match target_func {

@@ -1,5 +1,5 @@
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use walzer32_apk::ApkPackage;
 
 /// Structured description of a connected Android device inspected via ADB
@@ -121,14 +121,22 @@ pub fn adb_binary() -> std::ffi::OsString {
     if Command::new("adb").arg("version").output().is_ok() {
         return "adb".into();
     }
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        let scrcpy_adb = std::path::Path::new(&home).join(r"Downloads\scrcpy-win64-v5.0.1\adb.exe");
-        if scrcpy_adb.exists() {
-            return scrcpy_adb.into_os_string();
-        }
-        let sdk_adb = std::path::Path::new(&home).join(r"AppData\Local\Android\Sdk\platform-tools\adb.exe");
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let sdk_adb = std::path::Path::new(&local).join(r"Android\Sdk\platform-tools\adb.exe");
         if sdk_adb.exists() {
             return sdk_adb.into_os_string();
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        for rel in [
+            r"AppData\Local\Android\Sdk\platform-tools\adb.exe",
+            "Android/Sdk/platform-tools/adb",
+            "Library/Android/sdk/platform-tools/adb",
+        ] {
+            let sdk_adb = std::path::Path::new(&home).join(rel);
+            if sdk_adb.exists() {
+                return sdk_adb.into_os_string();
+            }
         }
     }
     "adb".into()
@@ -137,6 +145,15 @@ pub fn adb_binary() -> std::ffi::OsString {
 /// Queries ADB for all currently connected and authorized Android devices
 pub fn list_devices() -> Result<Vec<AdbDeviceInfo>, Box<dyn std::error::Error>> {
     let adb = adb_binary();
+    // Bring the daemon up with detached stdio first: a freshly started (or
+    // restarted after a version mismatch) adb server inherits our pipe handles,
+    // which would keep `Command::output()` waiting for EOF until it exits.
+    let _ = Command::new(&adb)
+        .arg("start-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let output = Command::new(&adb).arg("devices").output()?;
     let text = String::from_utf8_lossy(&output.stdout);
     let serials = parse_adb_devices_output(&text);

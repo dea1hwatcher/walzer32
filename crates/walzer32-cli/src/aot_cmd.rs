@@ -1,9 +1,7 @@
+use crate::runtime::LoadedGuestRuntime;
 use std::fs;
 use std::path::Path;
-use walzer32_bridge::{BionicBridge, GlesBridge, JniBridge};
-use walzer32_core::{FlatMemory, GuestAddr};
-use walzer32_elf::{CompositeResolver, ElfLoader};
-use walzer32_rt::{calculate_sha256, DbtEngine};
+use walzer32_rt::calculate_sha256;
 
 pub fn compile_aot(
     so_path: &str,
@@ -20,38 +18,13 @@ pub fn compile_aot(
     let default_output = format!("{so_path}.walzer32_cache");
     let out_file = output_path.unwrap_or(&default_output);
 
-    // 1. Setup arena memory and bridges
-    let memory_base = GuestAddr::new(0x2000_0000);
-    let memory_size = 128 * 1024 * 1024;
-    let mut mem = FlatMemory::new(memory_base, memory_size);
-
-    let bionic_base = GuestAddr::new(0x2700_0000);
-    let heap_base = GuestAddr::new(0x2710_0000);
-    let bionic = BionicBridge::new(bionic_base, heap_base, 8 * 1024 * 1024);
-    bionic.install_stubs(&mut mem)?;
-
-    let jni_base = GuestAddr::new(0x2705_0000);
-    let jni = JniBridge::new(jni_base);
-    jni.install(&mut mem)?;
-
-    let gles_base = GuestAddr::new(0x2708_0000);
-    let gles_heap = GuestAddr::new(0x2709_0000);
-    let gles = GlesBridge::new(gles_base, gles_heap);
-    gles.install_stubs(&mut mem)?;
-
-    let resolver = CompositeResolver::new().with(&bionic).with(&gles);
-
-    // 2. Load ELF
-    let load_base = GuestAddr::new(0x2000_0000);
-    let lib = ElfLoader::load(&data, load_base, &mut mem, &resolver)?;
+    let runtime = LoadedGuestRuntime::load(&data, None, false, false)?;
+    let lib = runtime.lib;
+    let mut engine = runtime.engine;
 
     println!("Loaded library: {:?}", lib.soname.as_deref().unwrap_or("unnamed"));
     println!("Load Base:      {}", lib.load_base);
     println!("Exported syms:  {} symbols", lib.symbols.len());
-
-    // 3. Initialize DBT Engine
-    let mut engine = DbtEngine::new(mem);
-    engine.cpu.set_sp(0x27FF_F000);
 
     // 4. Gather entry points
     let mut entry_points = Vec::new();
