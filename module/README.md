@@ -133,6 +133,20 @@ Java `MediaPlayer`. The runtime forwards those calls through the cached host
 `JavaVM` to the real activity in the same process, so the bundled ogg tracks
 play with the normal Android media pipeline.
 
+OpenAL mixes at 44.1 kHz while the host stream runs at 48 kHz. The bridge
+converts with a streaming 32-tap windowed-sinc resampler that keeps input
+history across chunks and defers the last few output frames of each chunk
+until the next one arrives, so the stream is continuous (linear interpolation
+with per-chunk clamping produced clicks at every 12.5 ms write boundary).
+
+Frame pacing is done by the runtime. The game's Java renderer caps frames with
+`Thread.sleep((animationInterval - elapsed) * 2 / 1_000_000)`, whose doubled
+sleep overshoots by a whole vsync: on a 120 Hz panel frames alternated
+between 8.3 ms and 25 ms. The runtime requests a 60 Hz window refresh
+(`preferredRefreshRate`), disables that Java limiter and sleeps in
+`nativeRender` until the interval requested through `setAnimationInterval`
+has elapsed, compensating for the fixed per-frame overhead.
+
 With the original guest on the Xperia, `nativeInit` takes about 1.4 seconds
 and `MenuScene` appears about 4.2 seconds after `nativeInit` starts (was 18
 seconds before indirect branches were dispatched inside generated code). The
