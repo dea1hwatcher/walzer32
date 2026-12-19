@@ -1,31 +1,90 @@
-/// High-Fidelity Audio Sample Rate Converter for Walzer32 DBT.
-/// Handles seamless fractional linear interpolation between guest sample rates
-/// (e.g. 44,100 Hz, 22,050 Hz) and host hardware mixer rate (48,000 Hz)
-/// with zero phase discontinuity across consecutive buffer chunks.
+/// Streaming windowed-sinc sample rate converter for 16-bit PCM.
+///
+/// Keeps enough input history (`tail`) to interpolate across chunk boundaries
+/// and defers the last few output frames of each chunk until the next chunk
+/// arrives, so the output is a continuous band-limited resampling of the whole
+/// stream rather than a series of per-chunk resamplings.
 pub struct AudioResampler {
     pub src_rate: u32,
     pub dst_rate: u32,
+    /// Next output position in input frames, relative to the next chunk start.
+    /// Negative values point into `tail` (outputs deferred from earlier chunks).
     phase: f64,
-    last_left: i16,
-    last_right: i16,
+    /// Last `2 * HALF_TAPS` input frames (interleaved stereo) seen so far.
+    tail: Vec<i16>,
+    /// Kernel values sampled over |d| in [0, HALF_TAPS] at `SUBDIV` steps per unit.
+    kernel: Vec<f32>,
+}
+
+/// Half-width of the interpolation kernel in input frames (32 taps total).
+const HALF_TAPS: usize = 16;
+/// Kernel table resolution: samples per input frame.
+const SUBDIV: usize = 512;
+
+fn build_kernel(src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    // Cutoff is scaled down when decimating so the kernel also acts as an
+    // anti-aliasing low-pass; when upsampling the input Nyquist is kept.
+    let ratio = (dst_rate as f64 / src_rate.max(1) as f64).min(1.0);
+    let h = HALF_TAPS as f64;
+    let mut table = Vec::with_capacity(HALF_TAPS * SUBDIV + 1);
+    for i in 0..=HALF_TAPS * SUBDIV {
+        let d = i as f64 / SUBDIV as f64;
+        let sinc = if d == 0.0 {
+            1.0
+        } else {
+            let x = std::f64::consts::PI * ratio * d;
+            x.sin() / x
+        };
+        // Blackman window over [-HALF_TAPS, HALF_TAPS].
+        let w = 0.42
+            + 0.5 * (std::f64::consts::PI * d / h).cos()
+            + 0.08 * (2.0 * std::f64::consts::PI * d / h).cos();
+        table.push((ratio * sinc * w) as f32);
+    }
+    table
 }
 
 impl AudioResampler {
     pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let src_rate = src_rate.max(1);
+        let dst_rate = dst_rate.max(1);
         Self {
-            src_rate: src_rate.max(1),
-            dst_rate: dst_rate.max(1),
+            src_rate,
+            dst_rate,
             phase: 0.0,
-            last_left: 0,
-            last_right: 0,
+            tail: Vec::new(),
+            kernel: build_kernel(src_rate, dst_rate),
         }
     }
 
-    /// Updates sample rates
+    /// Updates sample rates and restarts the stream state.
     pub fn set_rates(&mut self, src_rate: u32, dst_rate: u32) {
-        self.src_rate = src_rate.max(1);
-        self.dst_rate = dst_rate.max(1);
+        let src_rate = src_rate.max(1);
+        let dst_rate = dst_rate.max(1);
+        if self.src_rate != src_rate || self.dst_rate != dst_rate {
+            self.kernel = build_kernel(src_rate, dst_rate);
+        }
+        self.src_rate = src_rate;
+        self.dst_rate = dst_rate;
         self.phase = 0.0;
+        self.tail.clear();
+    }
+
+    #[inline]
+    fn kernel_at(&self, d: f32) -> f32 {
+        if d >= HALF_TAPS as f32 {
+            return 0.0;
+        }
+        let pos = d * SUBDIV as f32;
+        let idx = pos as usize;
+        let frac = pos - idx as f32;
+        let a = self.kernel[idx];
+        let b = if idx + 1 < self.kernel.len() {
+            self.kernel[idx + 1]
+        } else {
+            0.0
+        };
+        a + (b - a) * frac
     }
 
     /// Resamples interleaved stereo 16-bit PCM from `src_rate` to `dst_rate`.
@@ -39,54 +98,72 @@ impl AudioResampler {
         // Fast path: identical sample rates -> direct copy
         if self.src_rate == self.dst_rate {
             output.extend_from_slice(input);
-            if input.len() >= 2 {
-                self.last_left = input[input.len() - 2];
-                self.last_right = input[input.len() - 1];
-            }
+            self.phase = 0.0;
+            self.tail.clear();
             return;
         }
 
-        let input_frames = input.len() / 2;
-        if input_frames == 0 {
+        let frames = input.len() / 2;
+        if frames == 0 {
             return;
         }
 
         let step = self.src_rate as f64 / self.dst_rate as f64;
-        let estimated_output_frames = ((input_frames as f64 / step) + 2.0) as usize;
-        output.reserve(estimated_output_frames * 2);
+        let h = HALF_TAPS as i64;
+        let tail_frames = self.tail.len() / 2;
+        let limit = frames as f64 - HALF_TAPS as f64;
+        if self.phase < limit {
+            output.reserve((((limit - self.phase) / step) as usize + 2) * 2);
+        }
 
-        while self.phase < (input_frames as f64) {
-            let idx = self.phase.floor() as usize;
-            let frac = (self.phase - (idx as f64)) as f32;
-
-            let base0 = idx * 2;
-            let (l0, r0) = if base0 + 1 < input.len() {
-                (input[base0], input[base0 + 1])
-            } else {
-                (self.last_left, self.last_right)
-            };
-
-            let base1 = (idx + 1) * 2;
-            let (l1, r1) = if base1 + 1 < input.len() {
-                (input[base1], input[base1 + 1])
-            } else {
-                (l0, r0)
-            };
-
-            let l_interp = ((l0 as f32) * (1.0 - frac) + (l1 as f32) * frac) as i16;
-            let r_interp = ((r0 as f32) * (1.0 - frac) + (r1 as f32) * frac) as i16;
-
-            output.push(l_interp);
-            output.push(r_interp);
-
+        while self.phase < limit {
+            let idx = self.phase.floor() as i64;
+            let frac = (self.phase - idx as f64) as f32;
+            let mut l = 0.0f32;
+            let mut r = 0.0f32;
+            let mut sw = 0.0f32;
+            for k in -(h - 1)..=h {
+                let w = self.kernel_at((k as f32 - frac).abs());
+                if w == 0.0 {
+                    continue;
+                }
+                sw += w;
+                let ti = idx + k;
+                let (sl, sr) = if ti < 0 {
+                    let t = tail_frames as i64 + ti;
+                    if t >= 0 {
+                        let p = t as usize * 2;
+                        (self.tail[p], self.tail[p + 1])
+                    } else {
+                        (0, 0)
+                    }
+                } else if (ti as usize) < frames {
+                    let p = ti as usize * 2;
+                    (input[p], input[p + 1])
+                } else {
+                    (0, 0)
+                };
+                l += sl as f32 * w;
+                r += sr as f32 * w;
+            }
+            if sw > 1e-6 {
+                l /= sw;
+                r /= sw;
+            }
+            output.push(l.round().clamp(-32768.0, 32767.0) as i16);
+            output.push(r.round().clamp(-32768.0, 32767.0) as i16);
             self.phase += step;
         }
 
-        self.phase -= input_frames as f64;
-        if input.len() >= 2 {
-            self.last_left = input[input.len() - 2];
-            self.last_right = input[input.len() - 1];
-        }
+        self.phase -= frames as f64;
+
+        // Keep the most recent input frames for taps of deferred outputs.
+        let keep = 2 * HALF_TAPS;
+        let mut combined = Vec::with_capacity(self.tail.len() + frames * 2);
+        combined.extend_from_slice(&self.tail);
+        combined.extend_from_slice(&input[..frames * 2]);
+        let start = combined.len().saturating_sub(keep * 2);
+        self.tail = combined[start..].to_vec();
     }
 
     /// Converts mono PCM to stereo interleaved PCM, then resamples
@@ -104,11 +181,10 @@ impl AudioResampler {
         self.resample_stereo(&stereo_buf, output);
     }
 
-    /// Resets resampler phase and previous samples
+    /// Resets resampler phase and stream history
     pub fn reset(&mut self) {
         self.phase = 0.0;
-        self.last_left = 0;
-        self.last_right = 0;
+        self.tail.clear();
     }
 }
 
@@ -283,10 +359,108 @@ mod tests {
 
         let mut output = Vec::new();
         resampler.resample_stereo(&input, &mut output);
+        // The kernel needs HALF_TAPS frames of lookahead, so the last outputs of
+        // a chunk are deferred until the next chunk arrives.
+        let first_frames = output.len() / 2;
+        assert!(
+            (first_frames as i32 - 462).abs() <= 2,
+            "first chunk emitted {first_frames} frames"
+        );
 
-        // 441 frames * (48000 / 44100) = ~480 frames = ~960 samples
+        let continuation = vec![0i16; 32 * 2];
+        resampler.resample_stereo(&continuation, &mut output);
+        // (441 + 32 - 16 lookahead) frames * (48000 / 44100) = ~497 frames
         let out_frames = output.len() / 2;
-        assert!((out_frames as i32 - 480).abs() <= 2);
+        assert!(
+            (out_frames as i32 - 497).abs() <= 3,
+            "stream emitted {out_frames} frames"
+        );
+    }
+
+    /// Runs a sine wave through the resampler in 551-frame chunks (the OpenAL
+    /// write size) and returns the RMS error against the ideal tone in dB.
+    fn tone_snr_db(freq_hz: f64) -> f64 {
+        let src = 44100u32;
+        let dst = 48000u32;
+        let amp = 10000.0f64;
+        let total = 22050usize;
+        let mut resampler = AudioResampler::new(src, dst);
+        let mut output = Vec::new();
+        let mut chunk = Vec::new();
+        for start in (0..total).step_by(551) {
+            let n = (total - start).min(551);
+            chunk.clear();
+            for i in 0..n {
+                let v = (amp * (2.0 * std::f64::consts::PI * freq_hz * (start + i) as f64 / src as f64).sin())
+                    .round() as i16;
+                chunk.push(v);
+                chunk.push(v);
+            }
+            resampler.resample_stereo(&chunk, &mut output);
+        }
+        let frames = output.len() / 2;
+        let mut err = 0.0f64;
+        let mut sig = 0.0f64;
+        for k in 200..frames - 200 {
+            let reference = amp * (2.0 * std::f64::consts::PI * freq_hz * k as f64 / dst as f64).sin();
+            let e = output[k * 2] as f64 - reference;
+            err += e * e;
+            sig += reference * reference;
+        }
+        if err == 0.0 {
+            return 200.0;
+        }
+        10.0 * (sig / err).log10()
+    }
+
+    #[test]
+    fn test_resampler_high_frequency_snr() {
+        // Linear interpolation scored ~15 dB at 10 kHz and ~5 dB near Nyquist;
+        // the windowed-sinc kernel should stay well above 60 dB.
+        assert!(tone_snr_db(1000.0) > 75.0, "1 kHz SNR {}", tone_snr_db(1000.0));
+        assert!(tone_snr_db(10000.0) > 70.0, "10 kHz SNR {}", tone_snr_db(10000.0));
+        assert!(tone_snr_db(18000.0) > 60.0, "18 kHz SNR {}", tone_snr_db(18000.0));
+    }
+
+    #[test]
+    fn test_resampler_streaming_matches_whole_signal_across_chunk_boundaries() {
+        // A burst placed exactly across the 551-frame chunk boundary must come
+        // out identical to resampling the whole signal in one go (no click).
+        let src = 44100u32;
+        let dst = 48000u32;
+        let mut signal = vec![0i16; 22050];
+        for i in 545..560 {
+            signal[i] = (12000.0 * (2.0 * std::f64::consts::PI * 800.0 * i as f64 / src as f64).sin()) as i16;
+        }
+
+        let mut streamed = AudioResampler::new(src, dst);
+        let mut out_chunks = Vec::new();
+        let mut chunk = Vec::new();
+        for start in (0..signal.len()).step_by(551) {
+            let end = (start + 551).min(signal.len());
+            chunk.clear();
+            for &v in &signal[start..end] {
+                chunk.push(v);
+                chunk.push(v);
+            }
+            streamed.resample_stereo(&chunk, &mut out_chunks);
+        }
+
+        let mut whole = AudioResampler::new(src, dst);
+        let mut out_whole = Vec::new();
+        let mut padded = Vec::new();
+        for &v in signal.iter().chain(std::iter::repeat(&0i16).take(2 * HALF_TAPS)) {
+            padded.push(v);
+            padded.push(v);
+        }
+        whole.resample_stereo(&padded, &mut out_whole);
+
+        let compare = out_chunks.len().min(out_whole.len()) - 2 * HALF_TAPS * 2;
+        let max_diff = (0..compare)
+            .map(|i| (out_chunks[i] as i32 - out_whole[i] as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "chunked vs whole-signal max diff {max_diff}");
     }
 
     #[test]

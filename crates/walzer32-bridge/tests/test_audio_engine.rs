@@ -129,9 +129,23 @@ fn test_audio_opensles_full_pipeline() {
     assert_eq!(cpu.reg(Reg::R0), SL_RESULT_SUCCESS);
     assert_eq!(audio.queued_count(), 1);
 
-    // 11. Verify ring buffer has ~480 resampled stereo frames at 48 kHz
+    // 11. The streaming resampler needs HALF_TAPS frames of lookahead, so the
+    // first chunk yields (441 - 16) * (48000 / 44100) = ~462 frames.
     let avail = audio.available_frames();
-    assert!((avail as i32 - 480).abs() <= 2);
+    assert!((avail as i32 - 462).abs() <= 3, "first chunk frames: {avail}");
+
+    // Enqueue a short continuation so the lookahead-deferred frames are emitted:
+    // (441 + 32 - 16) * (48000 / 44100) = ~497 frames total.
+    let tail_bytes = vec![0u8; 32 * 4];
+    mem.write_bytes(pcm_addr.add(raw_bytes.len() as u32), &tail_bytes).unwrap();
+    cpu.set_reg(Reg::R0, bq_itf);
+    cpu.set_reg(Reg::R1, pcm_addr.add(raw_bytes.len() as u32).as_u32());
+    cpu.set_reg(Reg::R2, tail_bytes.len() as u32);
+    audio
+        .handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::SlBqEnqueue as u32), &mut cpu, &mut mem)
+        .unwrap();
+    let avail = audio.available_frames();
+    assert!((avail as i32 - 497).abs() <= 4, "stream frames: {avail}");
 
     // 12. Read host frames and verify volume attenuation
     let mut host_out = vec![0i16; avail * 2];
@@ -213,9 +227,24 @@ fn test_audio_aaudio_pipeline() {
         .unwrap();
     assert_eq!(cpu.reg(Reg::R0), 220);
 
-    // Resampled to 48 kHz stereo: 220 * (48000 / 22050) = ~478 frames
+    // Resampled to 48 kHz stereo with HALF_TAPS frames of lookahead:
+    // (220 - 16) * (48000 / 22050) = ~444 frames from the first write.
     let avail = audio.available_frames();
-    assert!((avail as i32 - 478).abs() <= 4);
+    assert!((avail as i32 - 444).abs() <= 4, "first write frames: {avail}");
+
+    // A short silence continuation flushes the deferred frames:
+    // (220 + 32 - 16) * (48000 / 22050) = ~514 frames total.
+    let tail_bytes = vec![0u8; 32 * 2];
+    mem.write_bytes(GuestAddr::new(0x6800), &tail_bytes).unwrap();
+    cpu.set_reg(Reg::R0, stream_handle);
+    cpu.set_reg(Reg::R1, 0x6800);
+    cpu.set_reg(Reg::R2, 32);
+    cpu.set_reg(Reg::R3, 0);
+    audio
+        .handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::AAudioStreamWrite as u32), &mut cpu, &mut mem)
+        .unwrap();
+    let avail = audio.available_frames();
+    assert!((avail as i32 - 514).abs() <= 5, "stream frames: {avail}");
 
     let mut host_out = vec![0i16; avail * 2];
     audio.read_host_frames(&mut host_out);
