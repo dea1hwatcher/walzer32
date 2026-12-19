@@ -192,3 +192,77 @@ fn test_egl_choose_config_aapcs_stack() {
         "configs must receive valid config handle"
     );
 }
+
+#[test]
+fn test_gles_get_string_is_cached_and_exit_stops_execution() {
+    use walzer32_bridge::jni::JniBridge;
+    use walzer32_bridge::trampoline::invoke_guest_all;
+    use walzer32_core::FlatMemory;
+    use walzer32_elf::SymbolResolver;
+    use walzer32_rt::DbtEngine;
+
+    let mut mem = ArenaMemory::new().expect("arena");
+    let gles_stubs = GuestAddr::new(0x0005_0000);
+    let gles_heap = GuestAddr::new(0x0006_0000);
+    mem.commit_range(gles_stubs, 0x0001_0000).unwrap();
+    mem.commit_range(gles_heap, 0x0010_0000).unwrap();
+
+    let mut gles = GlesBridge::new(gles_stubs, gles_heap);
+    gles.install_stubs(&mut mem).unwrap();
+
+    let mut cpu = CpuState::new();
+    cpu.set_reg(Reg::R0, 0x1F02); // GL_VERSION
+    gles.handle_svc(GLES_SVC_MAGIC | (GlesFuncId::GlGetString as u32), &mut cpu, &mut mem)
+        .unwrap();
+    let ptr1 = cpu.reg(Reg::R0);
+    assert_ne!(ptr1, 0);
+
+    cpu.set_reg(Reg::R0, 0x1F02); // GL_VERSION
+    gles.handle_svc(GLES_SVC_MAGIC | (GlesFuncId::GlGetString as u32), &mut cpu, &mut mem)
+        .unwrap();
+    let ptr2 = cpu.reg(Reg::R0);
+    assert_eq!(ptr2, ptr1, "glGetString must cache guest string allocation");
+
+    // Verify ExitStub terminates invoke_guest_all cleanly with exit code
+    let mut flat = FlatMemory::new(GuestAddr::new(0x0001_0000), 0x0020_0000);
+    let mut bionic = BionicBridge::new(
+        GuestAddr::new(0x0002_0000),
+        GuestAddr::new(0x0004_0000),
+        0x0002_0000,
+    );
+    bionic.install_stubs(&mut flat).unwrap();
+    let mut jni = JniBridge::new(GuestAddr::new(0x0006_0000));
+    jni.install(&mut flat).unwrap();
+
+    // Guest code at 0x0001_0000:
+    //   mov r0, #42       -> 0xE3A0002A
+    //   bl exit_stub      -> compute branch to bionic exit stub
+    // If exit does NOT stop execution, subsequent mov r0, #99; bx lr would return 99!
+    let code_addr = GuestAddr::new(0x0001_0000);
+    let exit_stub = bionic
+        .resolve("exit")
+        .expect("ExitStub addr");
+    let bl_off = ((exit_stub.as_u32() as i32) - (code_addr.as_u32() as i32 + 4 + 8)) >> 2;
+    let bl_insn = 0xEB00_0000u32 | ((bl_off as u32) & 0x00FF_FFFF);
+    flat.write_u32(code_addr, 0xE3A0_002A).unwrap(); // mov r0, #42
+    flat.write_u32(code_addr.add(4), bl_insn).unwrap(); // bl exit
+    flat.write_u32(code_addr.add(8), 0xE3A0_0063).unwrap(); // mov r0, #99 (must not reach)
+    flat.write_u32(code_addr.add(12), 0xE12F_FF1E).unwrap(); // bx lr
+
+    let mut engine = DbtEngine::new(flat);
+    engine.cpu.set_reg(Reg::SP, 0x001F_0000);
+    let ret = invoke_guest_all(
+        &mut engine,
+        &mut bionic,
+        &mut jni,
+        None,
+        None,
+        None,
+        None,
+        None,
+        code_addr,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(ret, 42, "exit(42) must halt guest execution with code 42");
+}

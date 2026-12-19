@@ -58,6 +58,143 @@ fn read_str(mem: &impl Memory, addr: GuestAddr) -> String {
 // ─── Open, Read, Close ─────────────────────────────────────────────────────
 
 #[test]
+fn fopen_exposes_arm32_file_flags_and_releases_storage() {
+    let (mut bridge, mut mem, mut cpu) = setup();
+    let path = "/data/data/com.example.game/files/profile.plist";
+    bridge.vfs.register_file(path, b"profile".to_vec());
+    write_str(&mut mem, scratch(0), path);
+    write_str(&mut mem, scratch(128), "rb");
+    cpu.set_reg(Reg::R0, scratch(0).as_u32());
+    cpu.set_reg(Reg::R1, scratch(128).as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Fopen, &mut cpu, &mut mem).unwrap();
+    let stream = cpu.reg(Reg::R0);
+    assert_ne!(stream, 0);
+    assert_eq!(mem.read_u16(GuestAddr::new(stream + 12)).unwrap(), 4);
+    cpu.set_reg(Reg::R0, scratch(256).as_u32());
+    cpu.set_reg(Reg::R1, 1);
+    cpu.set_reg(Reg::R2, 7);
+    cpu.set_reg(Reg::R3, stream);
+    call_bionic(&mut bridge, BionicFuncId::Fread, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 7);
+    assert_eq!(mem.read_u8(GuestAddr::new(stream + 12)).unwrap() & 0x40, 0);
+    cpu.set_reg(Reg::R0, stream);
+    call_bionic(&mut bridge, BionicFuncId::Fclose, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    assert!(!bridge.heap_allocations.contains_key(&stream));
+}
+
+fn fresh_temp_root(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("walzer32-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("files")).unwrap();
+    root
+}
+
+#[test]
+fn create_write_rename_then_reopen_guest_profile() {
+    let (mut bridge, mut mem, mut cpu) = setup();
+    let root = fresh_temp_root("guest-profile");
+    bridge.vfs.mount_app_data_dir("com.example.game");
+    bridge.vfs.set_host_data_root(&root);
+    let tmp = "/data/user/0/com.example.game/files/profile.tmp";
+    let profile = "/data/data/com.example.game/files/profile.plist";
+    write_str(&mut mem, scratch(0), tmp);
+    write_str(&mut mem, scratch(128), profile);
+    write_str(&mut mem, scratch(256), "profile");
+    cpu.set_reg(Reg::R0, scratch(0).as_u32());
+    cpu.set_reg(Reg::R1, 0x41); // O_WRONLY | O_CREAT
+    call_bionic(&mut bridge, BionicFuncId::Open, &mut cpu, &mut mem).unwrap();
+    let fd = cpu.reg(Reg::R0);
+    assert_ne!(fd, u32::MAX);
+    cpu.set_reg(Reg::R1, scratch(256).as_u32());
+    cpu.set_reg(Reg::R2, 7);
+    call_bionic(&mut bridge, BionicFuncId::Write, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 7);
+    cpu.set_reg(Reg::R0, fd);
+    call_bionic(&mut bridge, BionicFuncId::SocketClose, &mut cpu, &mut mem).unwrap();
+    cpu.set_reg(Reg::R0, scratch(0).as_u32());
+    cpu.set_reg(Reg::R1, scratch(128).as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Rename, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    assert!(bridge.vfs.stat64(tmp).is_err());
+    assert_eq!(bridge.vfs.stat64(profile).unwrap().st_size, 7);
+    // The save is a real file in the app data tree, so a new process sees it.
+    assert_eq!(std::fs::read(root.join("files/profile.plist")).unwrap(), b"profile");
+    assert!(!root.join("files/profile.tmp").exists());
+    let restarted = {
+        let mut vfs = walzer32_rt::vfs::VirtualFileSystem::new();
+        vfs.mount_app_data_dir("com.example.game");
+        vfs.set_host_data_root(&root);
+        vfs
+    };
+    assert_eq!(restarted.stat64(profile).unwrap().st_size, 7);
+    let mut fresh = bridge.vfs.clone();
+    fresh.open_fds.clear();
+    let fd = fresh.open(profile, 0).unwrap();
+    let mut bytes = [0; 7];
+    assert_eq!(fresh.read(fd, &mut bytes).unwrap(), bytes.len());
+    assert_eq!(&bytes, b"profile");
+    assert!(bridge.vfs.open("/data/data/com.example.game2/files/profile.tmp", 0x41).is_err());
+    assert!(bridge.vfs.open("/data/data/com.example.game/../other", 0x41).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn guest_profile_survives_vfs_restart_and_rename_replaces_atomically() {
+    let (mut bridge, mut mem, mut cpu) = setup();
+    let root = fresh_temp_root("guest-save-restart");
+    bridge.vfs.mount_app_data_dir("com.example.game");
+    bridge.vfs.set_host_data_root(&root);
+    let tmp = "/data/user/0/com.example.game/files/playerPlist.tmp";
+    let profile = "/data/user/0/com.example.game/files/playerPlist.plist";
+    // First launch: no profile yet, so access() reports it missing.
+    write_str(&mut mem, scratch(0), profile);
+    cpu.set_reg(Reg::R0, scratch(0).as_u32());
+    cpu.set_reg(Reg::R1, 4); // R_OK
+    call_bionic(&mut bridge, BionicFuncId::Access, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), u32::MAX);
+    // Save: write a temporary file and publish it with rename().
+    write_str(&mut mem, scratch(0), tmp);
+    write_str(&mut mem, scratch(128), profile);
+    write_str(&mut mem, scratch(256), "v1-save");
+    cpu.set_reg(Reg::R0, scratch(0).as_u32());
+    cpu.set_reg(Reg::R1, 0x241); // O_WRONLY | O_CREAT | O_TRUNC
+    call_bionic(&mut bridge, BionicFuncId::Open, &mut cpu, &mut mem).unwrap();
+    let fd = cpu.reg(Reg::R0);
+    assert_ne!(fd, u32::MAX);
+    cpu.set_reg(Reg::R1, scratch(256).as_u32());
+    cpu.set_reg(Reg::R2, 7);
+    call_bionic(&mut bridge, BionicFuncId::Write, &mut cpu, &mut mem).unwrap();
+    cpu.set_reg(Reg::R0, fd);
+    call_bionic(&mut bridge, BionicFuncId::SocketClose, &mut cpu, &mut mem).unwrap();
+    cpu.set_reg(Reg::R0, scratch(0).as_u32());
+    cpu.set_reg(Reg::R1, scratch(128).as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Rename, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    // Next launch: a fresh bridge (new process, empty overlay) opens the saved file via fopen().
+    let (mut next, mut next_mem, mut next_cpu) = setup();
+    next.vfs.mount_app_data_dir("com.example.game");
+    next.vfs.set_host_data_root(&root);
+    write_str(&mut next_mem, scratch(0), profile);
+    write_str(&mut next_mem, scratch(128), "rb");
+    next_cpu.set_reg(Reg::R0, scratch(0).as_u32());
+    next_cpu.set_reg(Reg::R1, scratch(128).as_u32());
+    call_bionic(&mut next, BionicFuncId::Fopen, &mut next_cpu, &mut next_mem).unwrap();
+    let stream = next_cpu.reg(Reg::R0);
+    assert_ne!(stream, 0);
+    next_cpu.set_reg(Reg::R0, scratch(256).as_u32());
+    next_cpu.set_reg(Reg::R1, 1);
+    next_cpu.set_reg(Reg::R2, 7);
+    next_cpu.set_reg(Reg::R3, stream);
+    call_bionic(&mut next, BionicFuncId::Fread, &mut next_cpu, &mut next_mem).unwrap();
+    assert_eq!(next_cpu.reg(Reg::R0), 7);
+    assert_eq!(read_str(&next_mem, scratch(256)), "v1-save");
+    next_cpu.set_reg(Reg::R0, stream);
+    call_bionic(&mut next, BionicFuncId::Fclose, &mut next_cpu, &mut next_mem).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn test_open_read_close() {
     let (mut bridge, mut mem, mut cpu) = setup();
     let path_addr = scratch(0x00);

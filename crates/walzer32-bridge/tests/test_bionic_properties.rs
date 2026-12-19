@@ -61,11 +61,11 @@ fn test_bionic_system_property_get_invoke() {
     engine.cpu.set_sp(0x701F_F000);
 
     let len = invoke_guest(&mut engine, &mut bionic, &mut jni, code_addr, &[]).unwrap();
-    assert_eq!(len, 2); // "28" length
+    assert_eq!(len, 2); // "24" length
 
     let mut buf = [0u8; 3];
     engine.mem.read_bytes(val_out_addr, &mut buf).unwrap();
-    assert_eq!(&buf, b"28\0");
+    assert_eq!(&buf, b"24\0");
 }
 
 #[test]

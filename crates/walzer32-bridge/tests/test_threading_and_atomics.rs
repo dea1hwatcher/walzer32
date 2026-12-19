@@ -238,10 +238,10 @@ fn test_bionic_pthread_create_and_mutex() {
 
     // Verify thread creation was registered
     let tid = engine.mem.read_u32(tid_out_addr).unwrap();
-    assert_eq!(tid, 1);
+    assert_eq!(tid, 2);
     assert_eq!(bionic.threads.len(), 1);
-    let desc = bionic.threads.get(&1).unwrap();
-    assert_eq!(desc.id, 1);
+    let desc = bionic.threads.get(&2).unwrap();
+    assert_eq!(desc.id, 2);
     assert_eq!(desc.start_routine, thread_func_addr);
     assert_eq!(desc.arg, 1234);
     assert_ne!(desc.stack_top.as_u32(), 0);

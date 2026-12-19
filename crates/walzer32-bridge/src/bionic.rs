@@ -3,10 +3,15 @@ unsafe extern "C" {
     fn __android_log_print(prio: std::os::raw::c_int, tag: *const std::os::raw::c_char, fmt: *const std::os::raw::c_char, ...) -> std::os::raw::c_int;
 }
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use walzer32_core::{GuestAddr, Memory, MemoryError, Reg};
 use walzer32_elf::{DsoRegistry, SymbolResolver};
 use walzer32_rt::FutexManager;
+use crate::bionic_net::*;
 use crate::bionic_regex::{count_capture_groups, fnmatch_internal, regex_match_internal, CompiledRegex};
 pub use walzer32_elf::{RTLD_DEFAULT, RTLD_NEXT};
 
@@ -50,10 +55,17 @@ pub enum BlockingBionicOp {
     },
 }
 
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ThreadRecord {
+    pub retval: Option<u32>,
+    pub host_tid: u64,
+    pub is_blocking: bool,
+}
+
 /// Thread-safe join/exit coordinator shared across all guest worker threads.
 #[derive(Clone, Default)]
 pub struct ThreadExitCoordinator {
-    state: Arc<(Mutex<HashMap<u32, Option<u32>>>, Condvar)>,
+    state: Arc<(Mutex<HashMap<u32, ThreadRecord>>, Condvar)>,
 }
 
 impl ThreadExitCoordinator {
@@ -64,7 +76,7 @@ impl ThreadExitCoordinator {
     pub fn register(&self, tid: u32) {
         let (lock, _) = &*self.state;
         let mut map = lock.lock().unwrap();
-        map.entry(tid).or_insert(None);
+        map.entry(tid).or_default();
     }
 
     pub fn is_tracked(&self, tid: u32) -> bool {
@@ -74,13 +86,54 @@ impl ThreadExitCoordinator {
 
     pub fn try_get_finished(&self, tid: u32) -> Option<u32> {
         let (lock, _) = &*self.state;
-        lock.lock().unwrap().get(&tid).copied().flatten()
+        lock.lock().unwrap().get(&tid).and_then(|rec| rec.retval)
     }
 
     pub fn mark_finished(&self, tid: u32, retval: u32) {
         let (lock, cvar) = &*self.state;
         let mut map = lock.lock().unwrap();
-        map.insert(tid, Some(retval));
+        let entry = map.entry(tid).or_default();
+        entry.retval = Some(retval);
+        entry.is_blocking = false;
+        cvar.notify_all();
+    }
+
+    pub fn begin_blocking(&self, tid: u32, host_tid: u64) {
+        let (lock, _) = &*self.state;
+        let mut map = lock.lock().unwrap();
+        let entry = map.entry(tid).or_default();
+        entry.host_tid = host_tid;
+        entry.is_blocking = true;
+    }
+
+    pub fn end_blocking(&self, tid: u32) {
+        let (lock, _) = &*self.state;
+        let mut map = lock.lock().unwrap();
+        if let Some(entry) = map.get_mut(&tid) {
+            entry.is_blocking = false;
+        }
+    }
+
+    pub fn get_blocking_host_tid(&self, tid: u32) -> Option<u64> {
+        let (lock, _) = &*self.state;
+        let map = lock.lock().unwrap();
+        map.get(&tid).and_then(|entry| {
+            if entry.is_blocking && entry.host_tid != 0 {
+                Some(entry.host_tid)
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn interrupt(&self, _tid: u32) {
+        #[cfg(target_os = "android")]
+        if let Some(host_tid) = self.get_blocking_host_tid(_tid) {
+            unsafe {
+                libc::syscall(libc::SYS_tgkill, libc::getpid(), host_tid as i32, libc::SIGURG);
+            }
+        }
+        let (_, cvar) = &*self.state;
         cvar.notify_all();
     }
 
@@ -88,10 +141,12 @@ impl ThreadExitCoordinator {
         let (lock, cvar) = &*self.state;
         let mut map = lock.lock().unwrap();
         loop {
-            match map.get(&tid).copied() {
+            match map.get(&tid) {
                 None => return None,
-                Some(Some(retval)) => return Some(retval),
-                Some(None) => {
+                Some(rec) => {
+                    if let Some(retval) = rec.retval {
+                        return Some(retval);
+                    }
                     map = cvar.wait(map).unwrap();
                 }
             }
@@ -679,6 +734,11 @@ pub enum BionicFuncId {
     Wcslen    = 492,
     Wcscpy    = 493,
     Wcscmp    = 494,
+    Atol      = 495,
+    Atoll     = 496,
+    Strtoll   = 497,
+    Fscanf    = 498,
+    Vsscanf   = 499,
 
     // Time & Date (Stage 66)
     Time        = 500,
@@ -1254,16 +1314,52 @@ pub enum BionicFuncId {
     CxaAllocateException        = 1336,
     GxxPersonalityV0            = 1337,
     CxaCallUnexpected           = 1338,
-    DeflateStub                 = 1340,
     ExitStub                    = 1341,
     Rmdir                       = 1342,
     Utime                       = 1343,
-    MathClassify                = 1344,
     WideCharStub                = 1345,
     BsdSignal                   = 1346,
     PthreadSetschedparam        = 1347,
     Fdopen                      = 1348,
-    GzStub                      = 1349,
+    Gethostname                 = 1350,
+    Gethostbyaddr               = 1351,
+    // zlib & gzip (backed by bionic_zlib)
+    Crc32                       = 1352,
+    Adler32                     = 1353,
+    Uncompress                  = 1354,
+    Compress                    = 1355,
+    Compress2                   = 1356,
+    CompressBound               = 1357,
+    InflateInit                 = 1358,
+    InflateInit2                = 1359,
+    Inflate                     = 1360,
+    InflateReset                = 1361,
+    InflateEnd                  = 1362,
+    DeflateInit                 = 1363,
+    DeflateInit2                = 1364,
+    Deflate                     = 1365,
+    DeflateReset                = 1366,
+    DeflateEnd                  = 1367,
+    Gzopen                      = 1368,
+    Gzread                      = 1369,
+    Gzgets                      = 1370,
+    Gzeof                       = 1371,
+    Gzseek                      = 1372,
+    Gztell                      = 1373,
+    Gzclose                     = 1374,
+    // IEEE 754 classification, rounding & decomposition
+    Fpclassifyd                 = 1375,
+    Fpclassifyf                 = 1376,
+    Isinf                       = 1377,
+    Isinff                      = 1378,
+    Isnan                       = 1379,
+    Isnanf                      = 1380,
+    Rint                        = 1381,
+    Rintf                       = 1382,
+    Fmaxf                       = 1383,
+    Fmax                        = 1384,
+    Frexp                       = 1385,
+    Modf                        = 1386,
 
     // Threading & Mutexes
     PthreadCreate = 20,
@@ -1621,6 +1717,11 @@ impl BionicFuncId {
             492 => Some(Self::Wcslen),
             493 => Some(Self::Wcscpy),
             494 => Some(Self::Wcscmp),
+            495 => Some(Self::Atol),
+            496 => Some(Self::Atoll),
+            497 => Some(Self::Strtoll),
+            498 => Some(Self::Fscanf),
+            499 => Some(Self::Vsscanf),
             500 => Some(Self::Time),
             501 => Some(Self::Difftime),
             502 => Some(Self::Clock),
@@ -2118,16 +2219,50 @@ impl BionicFuncId {
             1336 => Some(Self::CxaAllocateException),
             1337 => Some(Self::GxxPersonalityV0),
             1338 => Some(Self::CxaCallUnexpected),
-            1340 => Some(Self::DeflateStub),
             1341 => Some(Self::ExitStub),
             1342 => Some(Self::Rmdir),
             1343 => Some(Self::Utime),
-            1344 => Some(Self::MathClassify),
             1345 => Some(Self::WideCharStub),
             1346 => Some(Self::BsdSignal),
             1347 => Some(Self::PthreadSetschedparam),
             1348 => Some(Self::Fdopen),
-            1349 => Some(Self::GzStub),
+            1350 => Some(Self::Gethostname),
+            1351 => Some(Self::Gethostbyaddr),
+            1352 => Some(Self::Crc32),
+            1353 => Some(Self::Adler32),
+            1354 => Some(Self::Uncompress),
+            1355 => Some(Self::Compress),
+            1356 => Some(Self::Compress2),
+            1357 => Some(Self::CompressBound),
+            1358 => Some(Self::InflateInit),
+            1359 => Some(Self::InflateInit2),
+            1360 => Some(Self::Inflate),
+            1361 => Some(Self::InflateReset),
+            1362 => Some(Self::InflateEnd),
+            1363 => Some(Self::DeflateInit),
+            1364 => Some(Self::DeflateInit2),
+            1365 => Some(Self::Deflate),
+            1366 => Some(Self::DeflateReset),
+            1367 => Some(Self::DeflateEnd),
+            1368 => Some(Self::Gzopen),
+            1369 => Some(Self::Gzread),
+            1370 => Some(Self::Gzgets),
+            1371 => Some(Self::Gzeof),
+            1372 => Some(Self::Gzseek),
+            1373 => Some(Self::Gztell),
+            1374 => Some(Self::Gzclose),
+            1375 => Some(Self::Fpclassifyd),
+            1376 => Some(Self::Fpclassifyf),
+            1377 => Some(Self::Isinf),
+            1378 => Some(Self::Isinff),
+            1379 => Some(Self::Isnan),
+            1380 => Some(Self::Isnanf),
+            1381 => Some(Self::Rint),
+            1382 => Some(Self::Rintf),
+            1383 => Some(Self::Fmaxf),
+            1384 => Some(Self::Fmax),
+            1385 => Some(Self::Frexp),
+            1386 => Some(Self::Modf),
             _ => None,
         }
     }
@@ -2433,10 +2568,13 @@ pub struct BionicBridge {
     pub pid: u32,
     // Socket descriptor table: guest_fd -> (host_family, host_type, is_connected)
     pub socket_fds: HashMap<u32, (i32, i32, bool)>,
+    pub host_sockets: HashMap<u32, GuestSocketState>,
+    pub fd_aliases: HashMap<u32, u32>,
     pub epoll_fds: HashMap<u32, Vec<EpollRegistration>>,
     pub timers: HashMap<u32, PosixTimer>,
     pub next_timer_id: u32,
     pub rlimits: HashMap<u32, (u64, u64)>,
+    pub next_guest_fd: u32,
     pub next_socket_fd: u32,
     // Inlined net buffer for inet_ntoa result
     pub inet_ntoa_addr: GuestAddr,
@@ -2452,9 +2590,20 @@ pub struct BionicBridge {
     // Directory handle table: guest_dir_handle -> (vfs_path, entry_index)
     pub dir_handles: std::collections::HashMap<u32, (String, usize)>,
     pub next_dir_handle: u32,
+    // Host file streams for stdio (fopen, fread, fwrite, fseek, ftell, fclose)
+    pub host_file_streams: std::collections::HashMap<u32, std::fs::File>,
+    pub vfs_file_streams: std::collections::HashMap<u32, (std::sync::Arc<Vec<u8>>, usize)>,
+    // zlib/gzip streams (keyed by guest z_streamp or gzFile handle)
+    pub zlib_inflate_streams: HashMap<u32, crate::bionic_zlib::ZlibInflateStream>,
+    pub zlib_deflate_streams: HashMap<u32, crate::bionic_zlib::ZlibDeflateStream>,
+    pub gz_streams: HashMap<u32, crate::bionic_zlib::GzStream>,
+    pub next_gz_handle: u32,
+    pub dso_refcounts: std::collections::HashMap<u32, u32>,
     // strtok internal saved pointer (R0=0 means "continue from saved")
     pub strtok_saved: Option<GuestAddr>,
     pub mmap_current: GuestAddr,
+    pub mmap_limit: GuestAddr,
+    pub shared_mmap: Option<Arc<AtomicU32>>,
     pub mmap_regions: std::collections::HashMap<u32, usize>,
     pub heap_allocations: HashMap<u32, u32>,
     pub heap_block_sizes: HashMap<u32, u32>,
@@ -2607,6 +2756,8 @@ impl BionicBridge {
             env_addrs: HashMap::new(),
             pid: 1000,
             socket_fds: HashMap::new(),
+            host_sockets: HashMap::new(),
+            fd_aliases: HashMap::new(),
             epoll_fds: HashMap::new(),
             timers: HashMap::new(),
             next_timer_id: 1,
@@ -2624,6 +2775,7 @@ impl BionicBridge {
                 m.insert(9, (u64::MAX, u64::MAX)); // RLIMIT_AS
                 m
             },
+            next_guest_fd: 500,
             next_socket_fd: 10, // Guest FDs start at 10 to avoid clash with 0/1/2
             inet_ntoa_addr: stub_base.add(0x3B00),
             ttyname_addr: stub_base.add(0x3C00),
@@ -2635,8 +2787,17 @@ impl BionicBridge {
             next_pipe_fd: 100, // Guest pipe FDs start at 100
             dir_handles: std::collections::HashMap::new(),
             next_dir_handle: 200, // Guest DIR* handles start at 200
+            host_file_streams: std::collections::HashMap::new(),
+            vfs_file_streams: std::collections::HashMap::new(),
+            zlib_inflate_streams: HashMap::new(),
+            zlib_deflate_streams: HashMap::new(),
+            gz_streams: HashMap::new(),
+            next_gz_handle: 0x7A00_0000,
+            dso_refcounts: std::collections::HashMap::new(),
             strtok_saved: None,
             mmap_current: GuestAddr::new(0x7800_0000),
+            mmap_limit: GuestAddr::new(0xFFFF_F000),
+            shared_mmap: None,
             mmap_regions: std::collections::HashMap::new(),
             heap_allocations: HashMap::new(),
             heap_block_sizes: HashMap::new(),
@@ -2691,34 +2852,46 @@ impl BionicBridge {
         let bucket_sz = if actual_size <= 65536 {
             actual_size.next_power_of_two()
         } else {
-            (actual_size + 0xFFF) & !0xFFF
+            let Some(rounded) = actual_size.checked_add(0xFFF) else {
+                return GuestAddr::new(0);
+            };
+            rounded & !0xFFF
         };
 
         // Reuse freed chunk if available
-        if align_val <= 16 && bucket_sz <= 65536 {
-            if let Some(list) = self.free_buckets.get_mut(&bucket_sz) {
-                if let Some(p) = list.pop() {
-                    self.heap_allocations.insert(p, size);
-                    self.heap_block_sizes.insert(p, bucket_sz);
-                    return GuestAddr::new(p);
-                }
+        if let Some(list) = self.free_buckets.get_mut(&bucket_sz) {
+            if let Some(pos) = list.iter().rposition(|&p| (p & (align_val - 1)) == 0) {
+                let p = list.swap_remove(pos);
+                self.heap_allocations.insert(p, size);
+                self.heap_block_sizes.insert(p, bucket_sz);
+                return GuestAddr::new(p);
             }
         }
 
         // Allocate from heap if space remains
         let cur = self.heap_current.as_u32();
-        let aligned = (cur + align_val - 1) & !(align_val - 1);
+        let Some(aligned) = cur.checked_add(align_val - 1).map(|p| p & !(align_val - 1)) else {
+            return GuestAddr::new(0);
+        };
         let ptr = GuestAddr::new(aligned);
-        let res_ptr = if ptr.add(bucket_sz).as_u32() <= self.heap_limit.as_u32() {
+        let res_ptr = if aligned.checked_add(bucket_sz).is_some_and(|end| end <= self.heap_limit.as_u32()) {
             self.heap_current = ptr.add(bucket_sz);
             ptr
         } else {
-            let mmap_cur = self.mmap_current.as_u32();
-            let mmap_aligned = (mmap_cur + align_val - 1) & !(align_val - 1);
-            let p = GuestAddr::new(mmap_aligned);
-            let page_aligned_len = (bucket_sz + 0xFFF) & !0xFFF;
-            self.mmap_current = p.add(page_aligned_len);
-            let _ = mem.commit_range(p, page_aligned_len as usize);
+            // mmap reserves whole guest pages. Share the unused slots with the
+            // same size class instead of consuming 4 KiB per small allocation.
+            let span = bucket_sz.max(4096);
+            let Some(p) = self.alloc_mmap_bytes(span, align_val.max(4096), true) else {
+                return GuestAddr::new(0);
+            };
+            if mem.commit_range(p, span as usize).is_err() {
+                return GuestAddr::new(0);
+            }
+            if bucket_sz < span {
+                self.free_buckets.entry(bucket_sz).or_default().extend(
+                    (1..span / bucket_sz).rev().map(|i| p.as_u32() + i * bucket_sz),
+                );
+            }
             p
         };
 
@@ -2734,13 +2907,640 @@ impl BionicBridge {
         }
         self.heap_allocations.remove(&ptr);
         if let Some(bucket_sz) = self.heap_block_sizes.remove(&ptr) {
-            if bucket_sz <= 65536 {
-                self.free_buckets.entry(bucket_sz).or_default().push(ptr);
+            self.free_buckets.entry(bucket_sz).or_default().push(ptr);
+        }
+    }
+
+    // ARM32 Bionic clients can inline ferror/feof and directly read FILE._flags
+    // at byte 12. The stream map key must therefore be a guest pointer.
+    fn alloc_stdio_stream(&mut self, mem: &mut impl Memory, mode: &str) -> Result<u32, MemoryError> {
+        let ptr = self.alloc_guest_memory(128, 8, mem);
+        if ptr.as_u32() == 0 {
+            return Ok(0);
+        }
+        let flags = if mode.contains('+') { 0x10 } else if mode.starts_with('r') { 4 } else { 8 };
+        mem.write_bytes(ptr, &[0; 128])?;
+        mem.write_u16(ptr.add(12), flags)?;
+        mem.write_u16(ptr.add(14), u16::MAX)?; // no raw guest fd
+        Ok(ptr.as_u32())
+    }
+
+    fn write_errno(&self, mem: &mut (impl Memory + ?Sized), err: u32) {
+        let _ = mem.write_u32(self.stub_base.add(0x3820), err);
+    }
+
+    fn is_fd_in_use(&self, fd: u32) -> bool {
+        fd <= 2
+            || self.socket_fds.contains_key(&fd)
+            || self.host_sockets.contains_key(&fd)
+            || self.epoll_fds.contains_key(&fd)
+            || self.pipe_fds.contains_key(&fd)
+            || self.pipe_fds.values().any(|(w, _)| *w == fd)
+            || self.eventfd_table.contains_key(&fd)
+            || self.timerfd_table.contains_key(&fd)
+            || self.inotify_instances.contains_key(&fd)
+            || self.signalfd_table.contains_key(&fd)
+            || self.fd_aliases.contains_key(&fd)
+            || self.vfs.open_fds.contains_key(&fd)
+            || self.vfs.ashmem_regions.contains_key(&fd)
+    }
+
+    /// Allocates a unified guest file descriptor that never collides across
+    /// sockets, pipes, epoll, eventfd, timerfd, inotify, signalfd, VFS, or dup aliases.
+    pub fn alloc_guest_fd(&mut self) -> u32 {
+        let mut candidate = self.next_guest_fd.max(500);
+        while self.is_fd_in_use(candidate) {
+            candidate = candidate.wrapping_add(1).max(500);
+        }
+        self.next_guest_fd = candidate.wrapping_add(1).max(500);
+        candidate
+    }
+
+    #[inline]
+    pub fn resolve_fd(&self, mut fd: u32) -> u32 {
+        for _ in 0..16 {
+            if let Some(&target) = self.fd_aliases.get(&fd) {
+                fd = target;
+            } else {
+                break;
+            }
+        }
+        fd
+    }
+
+    fn close_guest_fd(&mut self, fd: u32) -> bool {
+        if self.fd_aliases.remove(&fd).is_some() {
+            return true;
+        }
+        let sock_removed = self.socket_fds.remove(&fd).is_some();
+        let host_sock_removed = self.host_sockets.remove(&fd).is_some();
+        if sock_removed || host_sock_removed {
+            return true;
+        }
+        self.epoll_fds.remove(&fd).is_some()
+            || self.pipe_fds.remove(&fd).is_some()
+            || self.eventfd_table.remove(&fd).is_some()
+            || self.timerfd_table.remove(&fd).is_some()
+            || self.inotify_instances.remove(&fd).is_some()
+            || self.signalfd_table.remove(&fd).is_some()
+            || self.vfs.close(fd).is_ok()
+    }
+
+    fn duplicate_guest_fd(&mut self, old_fd: u32, requested_new_fd: Option<u32>) -> u32 {
+        let canon = self.resolve_fd(old_fd);
+        if let Some(new_fd) = requested_new_fd {
+            if old_fd == new_fd || canon == new_fd {
+                return new_fd;
+            }
+            let _ = self.close_guest_fd(new_fd);
+        }
+        let new_fd = requested_new_fd.unwrap_or_else(|| self.alloc_guest_fd());
+
+        if let Some(sock_state) = self.host_sockets.get(&canon) {
+            let cloned = sock_state.try_clone_handle();
+            self.socket_fds
+                .insert(new_fd, (cloned.domain, cloned.sock_type, cloned.connected));
+            self.host_sockets.insert(new_fd, cloned);
+        } else if let Some(&info) = self.socket_fds.get(&canon) {
+            self.socket_fds.insert(new_fd, info);
+        } else {
+            self.fd_aliases.insert(new_fd, canon);
+        }
+        new_fd
+    }
+
+    fn check_fd_readiness(&mut self, fd: u32, requested: u32) -> u32 {
+        let canon = self.resolve_fd(fd);
+        if let Some(sock) = self.host_sockets.get_mut(&canon) {
+            return probe_host_socket_readiness(sock, requested);
+        }
+        if self.socket_fds.contains_key(&canon) {
+            return requested & POLLOUT;
+        }
+        if let Some((_, buf)) = self.pipe_fds.get(&canon) {
+            let mut ready = 0u32;
+            if !buf.is_empty() && (requested & POLLIN) != 0 {
+                ready |= POLLIN;
+            }
+            return ready;
+        }
+        if self.pipe_fds.values().any(|(w, _)| *w == canon) {
+            return requested & POLLOUT;
+        }
+        if let Some((counter, _)) = self.eventfd_table.get(&canon) {
+            let mut ready = requested & POLLOUT;
+            if *counter > 0 && (requested & POLLIN) != 0 {
+                ready |= POLLIN;
+            }
+            return ready;
+        }
+        if let Some((_, _, _, _, _, exp)) = self.timerfd_table.get(&canon) {
+            return if *exp > 0 { requested & POLLIN } else { 0 };
+        }
+        if let Some(inst) = self.inotify_instances.get(&canon) {
+            return if !inst.events.is_empty() {
+                requested & POLLIN
+            } else {
+                0
+            };
+        }
+        if self.signalfd_table.contains_key(&canon) {
+            return 0;
+        }
+        if self.vfs.open_fds.contains_key(&canon) || self.vfs.ashmem_regions.contains_key(&canon) {
+            return requested & (POLLIN | POLLOUT);
+        }
+        if canon == 0 {
+            return requested & POLLIN;
+        }
+        if canon == 1 || canon == 2 {
+            return requested & POLLOUT;
+        }
+        // Synthetic dummy descriptor registered only via epoll_ctl/poll in tests
+        requested
+    }
+
+    fn write_guest_hostent(
+        &mut self,
+        mem: &mut (impl Memory + ?Sized),
+        host: &str,
+        ip: [u8; 4],
+    ) -> Result<u32, MemoryError> {
+        let name_bytes = host.as_bytes();
+        let total = 36 + name_bytes.len() as u32 + 1;
+        let base = self.alloc_guest_memory(total, 4, mem);
+        if base.as_u32() == 0 {
+            return Ok(0);
+        }
+        // Layout: [0..20]=hostent, [20..28]=addr_list[2], [28..32]=aliases[1], [32..36]=in_addr, [36..]=name
+        let list_ptr = base.add(20);
+        let aliases_ptr = base.add(28);
+        let ip_ptr = base.add(32);
+        let name_ptr = base.add(36);
+
+        mem.write_u32(base, name_ptr.as_u32())?;
+        mem.write_u32(base.add(4), aliases_ptr.as_u32())?;
+        mem.write_u32(base.add(8), AF_INET as u32)?;
+        mem.write_u32(base.add(12), 4)?;
+        mem.write_u32(base.add(16), list_ptr.as_u32())?;
+        mem.write_u32(list_ptr, ip_ptr.as_u32())?;
+        mem.write_u32(list_ptr.add(4), 0)?;
+        mem.write_u32(aliases_ptr, 0)?;
+        mem.write_bytes(ip_ptr, &ip)?;
+        mem.write_bytes(name_ptr, name_bytes)?;
+        mem.write_u8(name_ptr.add(name_bytes.len() as u32), 0)?;
+        Ok(base.as_u32())
+    }
+
+    fn step_zstream_guest<F>(
+        strm_ptr: u32,
+        mem: &mut (impl Memory + ?Sized),
+        step_fn: F,
+    ) -> Result<i32, MemoryError>
+    where
+        F: FnOnce(&[u8], &mut [u8]) -> (i32, usize, usize, u32),
+    {
+        if strm_ptr == 0 {
+            return Ok(crate::bionic_zlib::Z_STREAM_ERROR);
+        }
+        let strm_addr = GuestAddr::new(strm_ptr);
+        let (next_in, avail_in, total_in, next_out, avail_out, total_out) =
+            crate::bionic_zlib::read_zstream_cursors(mem, strm_addr)?;
+        if (avail_in > 0 && next_in == 0) || (avail_out > 0 && next_out == 0) {
+            return Ok(crate::bionic_zlib::Z_STREAM_ERROR);
+        }
+
+        let in_len = (avail_in as usize).min(16 * 1024 * 1024);
+        let out_len = (avail_out as usize).min(16 * 1024 * 1024);
+        let mut in_buf = vec![0u8; in_len];
+        if in_len > 0 {
+            mem.read_bytes(GuestAddr::new(next_in), &mut in_buf)?;
+        }
+        let mut out_buf = vec![0u8; out_len];
+
+        let (status, consumed, written, adler) = step_fn(&in_buf, &mut out_buf);
+        if written > 0 {
+            mem.write_bytes(GuestAddr::new(next_out), &out_buf[..written])?;
+        }
+        crate::bionic_zlib::write_zstream_cursors(
+            mem,
+            strm_addr,
+            next_in.wrapping_add(consumed as u32),
+            avail_in.saturating_sub(consumed as u32),
+            total_in.wrapping_add(consumed as u32),
+            next_out.wrapping_add(written as u32),
+            avail_out.saturating_sub(written as u32),
+            total_out.wrapping_add(written as u32),
+            adler,
+        )?;
+        Ok(status)
+    }
+
+fn log_guest_stdio(is_err: bool, text: &str) {
+    let trimmed = text.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "android")]
+    unsafe {
+        let prio = if is_err { 5 } else { 4 };
+        let tag = b"Walzer32Guest\0".as_ptr() as *const std::os::raw::c_char;
+        let msg = std::ffi::CString::new(trimmed.replace('\0', " ")).unwrap_or_default();
+        __android_log_print(
+            prio,
+            tag,
+            b"%s\0".as_ptr() as *const std::os::raw::c_char,
+            msg.as_ptr(),
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if is_err {
+            eprintln!("[Guest stderr] {}", trimmed);
+        } else {
+            println!("[Guest stdout] {}", trimmed);
+        }
+    }
+}
+
+    fn read_vfs_or_host_file(&self, path: &str) -> Option<Vec<u8>> {
+        let clean = path.trim_start_matches('/');
+        self.asset_store
+            .get(path)
+            .or_else(|| self.asset_store.get(clean))
+            .cloned()
+            .or_else(|| self.vfs.get_file(path).map(|a| (*a).clone()))
+            .or_else(|| self.vfs.get_file(clean).map(|a| (*a).clone()))
+            .or_else(|| {
+                self.vfs
+                    .get_file(&format!("/assets/{}", clean))
+                    .map(|a| (*a).clone())
+            })
+            .or_else(|| {
+                self.vfs
+                    .get_file(&format!("/android_asset/{}", clean))
+                    .map(|a| (*a).clone())
+            })
+            .or_else(|| std::fs::read(path).ok())
+    }
+
+    fn run_poll_fds(
+        &mut self,
+        fds_ptr: GuestAddr,
+        nfds: u32,
+        timeout_ms: i32,
+        mem: &mut (impl Memory + ?Sized),
+    ) -> Result<u32, MemoryError> {
+        if fds_ptr.as_u32() == 0 || nfds == 0 || nfds > 4096 {
+            return Ok(0);
+        }
+        let mut entries: Vec<(u32, u16)> = Vec::with_capacity(nfds as usize);
+        for i in 0..nfds {
+            let slot = fds_ptr.add(i * 8);
+            let fd = mem.read_u32(slot)?;
+            let events = mem.read_u16(slot.add(4))?;
+            entries.push((fd, events));
+        }
+        let wait_cap = if timeout_ms < 0 {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis((timeout_ms as u64).min(5000))
+        };
+        let deadline = Instant::now() + wait_cap;
+        let mut ready_cnt;
+        let mut revents_vec = vec![0u16; entries.len()];
+        loop {
+            ready_cnt = 0;
+            for (idx, &(fd, events)) in entries.iter().enumerate() {
+                if (fd as i32) < 0 {
+                    revents_vec[idx] = 0;
+                    continue;
+                }
+                let mask = self.check_fd_readiness(fd, events as u32) as u16;
+                revents_vec[idx] = mask;
+                if mask != 0 {
+                    ready_cnt += 1;
+                }
+            }
+            if ready_cnt > 0 || timeout_ms == 0 || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for (idx, &rev) in revents_vec.iter().enumerate() {
+            let slot = fds_ptr.add((idx as u32) * 8);
+            mem.write_u16(slot.add(6), rev)?;
+        }
+        Ok(ready_cnt)
+    }
+
+    fn run_select_poll(
+        &mut self,
+        nfds: u32,
+        readfds: GuestAddr,
+        writefds: GuestAddr,
+        exceptfds: GuestAddr,
+        timeout_ms: i32,
+        mem: &mut (impl Memory + ?Sized),
+    ) -> Result<u32, MemoryError> {
+        if nfds == 0 || (readfds.as_u32() == 0 && writefds.as_u32() == 0 && exceptfds.as_u32() == 0) {
+            return Ok(0);
+        }
+        let max_fd = nfds.min(1024);
+        let words = ((max_fd + 31) / 32) as usize;
+        let mut r_in = vec![0u32; words];
+        let mut w_in = vec![0u32; words];
+        let mut e_in = vec![0u32; words];
+        for w in 0..words {
+            if readfds.as_u32() != 0 {
+                r_in[w] = mem.read_u32(readfds.add((w * 4) as u32))?;
+            }
+            if writefds.as_u32() != 0 {
+                w_in[w] = mem.read_u32(writefds.add((w * 4) as u32))?;
+            }
+            if exceptfds.as_u32() != 0 {
+                e_in[w] = mem.read_u32(exceptfds.add((w * 4) as u32))?;
+            }
+        }
+        let wait_cap = if timeout_ms < 0 {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis((timeout_ms as u64).min(5000))
+        };
+        let deadline = Instant::now() + wait_cap;
+        let mut r_out = vec![0u32; words];
+        let mut w_out = vec![0u32; words];
+        let mut e_out = vec![0u32; words];
+        let mut ready_bits;
+        loop {
+            r_out.fill(0);
+            w_out.fill(0);
+            e_out.fill(0);
+            ready_bits = 0;
+            for fd in 0..max_fd {
+                let w = (fd / 32) as usize;
+                let bit = 1u32 << (fd % 32);
+                let mut req = 0u32;
+                if (r_in[w] & bit) != 0 { req |= POLLIN; }
+                if (w_in[w] & bit) != 0 { req |= POLLOUT; }
+                if (e_in[w] & bit) != 0 { req |= POLLERR | POLLHUP; }
+                if req == 0 {
+                    continue;
+                }
+                let got = self.check_fd_readiness(fd, req);
+                if (r_in[w] & bit) != 0 && (got & POLLIN) != 0 {
+                    r_out[w] |= bit;
+                    ready_bits += 1;
+                }
+                if (w_in[w] & bit) != 0 && (got & POLLOUT) != 0 {
+                    w_out[w] |= bit;
+                    ready_bits += 1;
+                }
+                if (e_in[w] & bit) != 0 && (got & (POLLERR | POLLHUP)) != 0 {
+                    e_out[w] |= bit;
+                    ready_bits += 1;
+                }
+            }
+            if ready_bits > 0 || timeout_ms == 0 || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for w in 0..words {
+            if readfds.as_u32() != 0 {
+                mem.write_u32(readfds.add((w * 4) as u32), r_out[w])?;
+            }
+            if writefds.as_u32() != 0 {
+                mem.write_u32(writefds.add((w * 4) as u32), w_out[w])?;
+            }
+            if exceptfds.as_u32() != 0 {
+                mem.write_u32(exceptfds.add((w * 4) as u32), e_out[w])?;
+            }
+        }
+        Ok(ready_bits)
+    }
+
+    fn socket_send_bytes(
+        &mut self,
+        fd: u32,
+        data: &[u8],
+        dest: Option<SocketAddr>,
+        mem: &mut (impl Memory + ?Sized),
+    ) -> i32 {
+        let canon = self.resolve_fd(fd);
+        let peer_target = match self.host_sockets.get_mut(&canon) {
+            Some(sock) => match &mut sock.backing {
+                HostSocketBacking::TcpStream(stream) => {
+                    return match stream.write(data) {
+                        Ok(n) => n as i32,
+                        Err(e) => {
+                            let err = io_error_to_errno(&e);
+                            sock.so_error = err;
+                            self.write_errno(mem, err);
+                            -1
+                        }
+                    };
+                }
+                HostSocketBacking::UdpSocket(udp) => {
+                    let res = if let Some(addr) = dest {
+                        udp.send_to(data, addr)
+                    } else {
+                        udp.send(data)
+                    };
+                    return match res {
+                        Ok(n) => n as i32,
+                        Err(e) => {
+                            let err = io_error_to_errno(&e);
+                            sock.so_error = err;
+                            self.write_errno(mem, err);
+                            -1
+                        }
+                    };
+                }
+                HostSocketBacking::SyntheticConnected { peer_fd, .. } => *peer_fd,
+                HostSocketBacking::Unconnected => {
+                    if let Some(addr) = dest
+                        && sock.sock_type == SOCK_DGRAM
+                    {
+                        let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                        match UdpSocket::bind(bind_addr) {
+                            Ok(udp) => {
+                                let _ = udp.set_nonblocking(sock.nonblocking);
+                                let res = udp.send_to(data, addr);
+                                sock.backing = HostSocketBacking::UdpSocket(udp);
+                                return match res {
+                                    Ok(n) => n as i32,
+                                    Err(e) => {
+                                        let err = io_error_to_errno(&e);
+                                        sock.so_error = err;
+                                        self.write_errno(mem, err);
+                                        -1
+                                    }
+                                };
+                            }
+                            Err(e) => {
+                                self.write_errno(mem, io_error_to_errno(&e));
+                                return -1;
+                            }
+                        }
+                    }
+                    return data.len() as i32;
+                }
+                HostSocketBacking::TcpListener(_) => {
+                    self.write_errno(mem, 107); // ENOTCONN
+                    return -1;
+                }
+            },
+            None if self.socket_fds.contains_key(&canon) => return data.len() as i32,
+            None => {
+                self.write_errno(mem, 9); // EBADF
+                return -1;
+            }
+        };
+        if let Some(pfd) = peer_target {
+            if let Some(peer) = self.host_sockets.get_mut(&pfd)
+                && let HostSocketBacking::SyntheticConnected { ref mut rx_buf, .. } = peer.backing
+            {
+                rx_buf.extend(data);
+            }
+            data.len() as i32
+        } else {
+            data.len() as i32
+        }
+    }
+
+    fn socket_recv_bytes(
+        &mut self,
+        fd: u32,
+        max_len: usize,
+        mem: &mut (impl Memory + ?Sized),
+    ) -> Result<(i32, Vec<u8>, Option<SocketAddr>), MemoryError> {
+        let canon = self.resolve_fd(fd);
+        let Some(sock) = self.host_sockets.get_mut(&canon) else {
+            if self.socket_fds.contains_key(&canon) {
+                return Ok((0, Vec::new(), None));
+            }
+            self.write_errno(mem, 9);
+            return Ok((-1, Vec::new(), None));
+        };
+        match &mut sock.backing {
+            HostSocketBacking::TcpStream(stream) => {
+                let mut buf = vec![0u8; max_len];
+                match stream.read(&mut buf) {
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Ok((n as i32, buf, stream.peer_addr().ok()))
+                    }
+                    Err(e) => {
+                        let err = io_error_to_errno(&e);
+                        sock.so_error = err;
+                        self.write_errno(mem, err);
+                        Ok((-1, Vec::new(), None))
+                    }
+                }
+            }
+            HostSocketBacking::UdpSocket(udp) => {
+                let mut buf = vec![0u8; max_len];
+                match udp.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        buf.truncate(n);
+                        Ok((n as i32, buf, Some(src)))
+                    }
+                    Err(e) => {
+                        let err = io_error_to_errno(&e);
+                        sock.so_error = err;
+                        self.write_errno(mem, err);
+                        Ok((-1, Vec::new(), None))
+                    }
+                }
+            }
+            HostSocketBacking::SyntheticConnected { rx_buf, .. } => {
+                if rx_buf.is_empty() {
+                    if sock.nonblocking {
+                        self.write_errno(mem, 11); // EAGAIN
+                        return Ok((-1, Vec::new(), None));
+                    }
+                    return Ok((0, Vec::new(), None));
+                }
+                let n = max_len.min(rx_buf.len());
+                let out: Vec<u8> = rx_buf.drain(..n).collect();
+                Ok((n as i32, out, None))
+            }
+            HostSocketBacking::Unconnected => Ok((0, Vec::new(), None)),
+            HostSocketBacking::TcpListener(_) => {
+                self.write_errno(mem, 107);
+                Ok((-1, Vec::new(), None))
             }
         }
     }
 
     /// Allocates an aligned buffer from the guest heap, returning GuestAddr(0) on OOM
+    /// Atomically reserves a bounded `[base, limit)` mmap region synchronized with `shared_mmap` if linked.
+    pub fn alloc_mmap_bytes(
+        &mut self,
+        size: u32,
+        align: u32,
+        page_align_len: bool,
+    ) -> Option<GuestAddr> {
+        if size == 0 {
+            return None;
+        }
+        let align_mask = align.max(8).checked_next_power_of_two()?.wrapping_sub(1);
+        let limit = self.mmap_limit.as_u32();
+        let alloc_len = if page_align_len {
+            size.checked_add(0xFFF)? & !0xFFF
+        } else {
+            size
+        };
+        if let Some(cursor) = &self.shared_mmap {
+            let mut allocated = None;
+            let local_cur = self.mmap_current.as_u32();
+            let res = cursor.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                let start = cur.max(local_cur).checked_add(align_mask)? & !align_mask;
+                let end = start.checked_add(alloc_len)?;
+                let next_cur = end.checked_add(0xFFF)? & !0xFFF;
+                if next_cur > limit {
+                    return None;
+                }
+                allocated = Some((start, next_cur));
+                Some(next_cur)
+            });
+            if res.is_ok() {
+                if let Some((start, next_cur)) = allocated {
+                    self.mmap_current = GuestAddr::new(next_cur);
+                    return Some(GuestAddr::new(start));
+                }
+            }
+            return None;
+        }
+
+        let start = self.mmap_current.as_u32().checked_add(align_mask)? & !align_mask;
+        let end = start.checked_add(alloc_len)?;
+        let next_cur = end.checked_add(0xFFF)? & !0xFFF;
+        if next_cur > limit {
+            return None;
+        }
+        self.mmap_current = GuestAddr::new(next_cur);
+        Some(GuestAddr::new(start))
+    }
+
+    fn current_mmap_cursor(&self) -> u32 {
+        let local = self.mmap_current.as_u32();
+        self.shared_mmap
+            .as_ref()
+            .map(|c| c.load(Ordering::SeqCst).max(local))
+            .unwrap_or(local)
+    }
+
+    fn advance_mmap_cursor(&mut self, min_end: u32) {
+        if min_end > self.mmap_current.as_u32() {
+            self.mmap_current = GuestAddr::new(min_end);
+        }
+        if let Some(cursor) = &self.shared_mmap {
+            cursor.fetch_max(min_end, Ordering::SeqCst);
+        }
+    }
+
     pub fn heap_alloc(&mut self, size: u32) -> GuestAddr {
         let align_size = (size + 7) & !7;
         if self.heap_current.add(align_size) <= self.heap_limit {
@@ -2748,21 +3548,41 @@ impl BionicBridge {
             self.heap_current = self.heap_current.add(align_size);
             ptr
         } else {
-            let p = self.mmap_current;
-            let aligned_len = (align_size + 0xFFF) & !0xFFF;
-            self.mmap_current = self.mmap_current.add(aligned_len);
-            p
+            self.alloc_mmap_bytes(align_size, 0x1000, true)
+                .unwrap_or(GuestAddr::new(0))
         }
     }
 
     /// Sets the base guest address for dynamic anonymous mmap allocations
     pub fn set_mmap_current(&mut self, addr: GuestAddr) {
         self.mmap_current = addr;
+        if let Some(cursor) = &self.shared_mmap {
+            cursor.store(addr.as_u32(), Ordering::SeqCst);
+        }
+    }
+
+    /// Sets bounded `[base, limit)` range for anonymous mmap and heap spill allocations.
+    pub fn set_mmap_bounds(&mut self, base: GuestAddr, limit: GuestAddr) {
+        self.mmap_limit = limit;
+        self.set_mmap_current(base);
+    }
+
+    /// Attaches a shared atomic mmap cursor shared with `DbtEngine` (`SYS_mmap2`) so Bionic heap/mmap and raw syscalls never overlap.
+    pub fn set_shared_mmap(&mut self, cursor: Arc<AtomicU32>) {
+        let cur = cursor.load(Ordering::SeqCst);
+        if cur >= self.mmap_current.as_u32() {
+            self.mmap_current = GuestAddr::new(cur);
+        } else {
+            cursor.store(self.mmap_current.as_u32(), Ordering::SeqCst);
+        }
+        self.shared_mmap = Some(cursor);
     }
 
     /// Registers a loaded DSO into the in-process linker registry
     pub fn register_library(&mut self, lib: walzer32_elf::LoadedLibrary) -> u32 {
-        self.dso_registry.register(lib)
+        let handle = self.dso_registry.register(lib);
+        self.dso_refcounts.insert(handle, 1);
+        handle
     }
 
     fn register_known_symbols(&mut self) {
@@ -3057,6 +3877,7 @@ impl BionicBridge {
             ("printf",    BionicFuncId::Printf),
             ("fprintf",   BionicFuncId::Fprintf),
             ("sscanf",    BionicFuncId::Sscanf),
+            ("vsscanf",   BionicFuncId::Vsscanf),
             ("vprintf",   BionicFuncId::Vprintf),
             ("vfprintf",  BionicFuncId::Vfprintf),
             ("vsprintf",  BionicFuncId::Vsprintf),
@@ -3615,8 +4436,9 @@ impl BionicBridge {
             ("strcoll",                              BionicFuncId::Strcasecmp),
             ("strxfrm",                              BionicFuncId::Strcasecmp),
             ("strtoull",                             BionicFuncId::Strtoull),
-            ("atol",                                 BionicFuncId::Strtoull),
-            ("atoll",                                BionicFuncId::Strtoull),
+            ("strtoll",                              BionicFuncId::Strtoll),
+            ("atol",                                 BionicFuncId::Atol),
+            ("atoll",                                BionicFuncId::Atoll),
             ("bcopy",                                BionicFuncId::Bcopy),
             ("objc_init_cxx_exception",              BionicFuncId::ObjcInitCxxException),
             ("__cxa_allocate_exception",             BionicFuncId::CxaAllocateException),
@@ -3624,32 +4446,41 @@ impl BionicBridge {
             ("__cxa_call_unexpected",                BionicFuncId::CxaCallUnexpected),
             ("__cxa_begin_cleanup",                  BionicFuncId::CxaBeginCleanup),
             ("__cxa_type_match",                     BionicFuncId::CxaBeginCleanup),
-            ("deflate",                              BionicFuncId::DeflateStub),
-            ("deflateEnd",                           BionicFuncId::DeflateStub),
-            ("deflateInit2_",                        BionicFuncId::DeflateStub),
-            ("deflateInit_",                         BionicFuncId::DeflateStub),
-            ("deflateReset",                         BionicFuncId::DeflateStub),
-            ("inflate",                              BionicFuncId::DeflateStub),
-            ("inflateEnd",                           BionicFuncId::DeflateStub),
-            ("inflateInit2_",                        BionicFuncId::DeflateStub),
-            ("inflateInit_",                         BionicFuncId::DeflateStub),
-            ("inflateReset",                         BionicFuncId::DeflateStub),
-            ("uncompress",                           BionicFuncId::DeflateStub),
-            ("crc32",                                BionicFuncId::DeflateStub),
+            ("deflate",                              BionicFuncId::Deflate),
+            ("deflateEnd",                           BionicFuncId::DeflateEnd),
+            ("deflateInit2_",                        BionicFuncId::DeflateInit2),
+            ("deflateInit_",                         BionicFuncId::DeflateInit),
+            ("deflateReset",                         BionicFuncId::DeflateReset),
+            ("inflate",                              BionicFuncId::Inflate),
+            ("inflateEnd",                           BionicFuncId::InflateEnd),
+            ("inflateInit2_",                        BionicFuncId::InflateInit2),
+            ("inflateInit_",                         BionicFuncId::InflateInit),
+            ("inflateReset",                         BionicFuncId::InflateReset),
+            ("uncompress",                           BionicFuncId::Uncompress),
+            ("compress",                             BionicFuncId::Compress),
+            ("compress2",                            BionicFuncId::Compress2),
+            ("compressBound",                        BionicFuncId::CompressBound),
+            ("crc32",                                BionicFuncId::Crc32),
+            ("adler32",                              BionicFuncId::Adler32),
             ("exit",                                 BionicFuncId::ExitStub),
             ("rmdir",                                BionicFuncId::Rmdir),
             ("utime",                                BionicFuncId::Utime),
-            ("__fpclassifyd",                        BionicFuncId::MathClassify),
-            ("__fpclassifyf",                        BionicFuncId::MathClassify),
-            ("__isinf",                              BionicFuncId::MathClassify),
-            ("__isinff",                             BionicFuncId::MathClassify),
-            ("isnan",                                BionicFuncId::MathClassify),
-            ("isnanf",                               BionicFuncId::MathClassify),
-            ("rint",                                 BionicFuncId::MathClassify),
-            ("rintf",                                BionicFuncId::MathClassify),
-            ("fmaxf",                                BionicFuncId::MathClassify),
-            ("frexp",                                BionicFuncId::MathClassify),
-            ("modf",                                 BionicFuncId::MathClassify),
+            ("__fpclassifyd",                        BionicFuncId::Fpclassifyd),
+            ("__fpclassifyf",                        BionicFuncId::Fpclassifyf),
+            ("__isinf",                              BionicFuncId::Isinf),
+            ("isinf",                                BionicFuncId::Isinf),
+            ("__isinff",                             BionicFuncId::Isinff),
+            ("isinff",                               BionicFuncId::Isinff),
+            ("isnan",                                BionicFuncId::Isnan),
+            ("__isnan",                              BionicFuncId::Isnan),
+            ("isnanf",                               BionicFuncId::Isnanf),
+            ("__isnanf",                             BionicFuncId::Isnanf),
+            ("rint",                                 BionicFuncId::Rint),
+            ("rintf",                                BionicFuncId::Rintf),
+            ("fmaxf",                                BionicFuncId::Fmaxf),
+            ("fmax",                                 BionicFuncId::Fmax),
+            ("frexp",                                BionicFuncId::Frexp),
+            ("modf",                                 BionicFuncId::Modf),
             ("btowc",                                BionicFuncId::WideCharStub),
             ("wctob",                                BionicFuncId::WideCharStub),
             ("wctype",                               BionicFuncId::WideCharStub),
@@ -3669,13 +4500,17 @@ impl BionicBridge {
             ("tmpfile",                              BionicFuncId::Fdopen),
             ("perror",                               BionicFuncId::Fdopen),
             ("setvbuf",                              BionicFuncId::Fdopen),
-            ("fscanf",                               BionicFuncId::Fdopen),
+            ("fscanf",                               BionicFuncId::Fscanf),
             ("vsyslog",                              BionicFuncId::Fdopen),
-            ("gethostname",                          BionicFuncId::Fdopen),
-            ("gethostbyaddr",                        BionicFuncId::Fdopen),
-            ("gzopen",                               BionicFuncId::GzStub),
-            ("gzread",                               BionicFuncId::GzStub),
-            ("gzclose",                              BionicFuncId::GzStub),
+            ("gethostname",                          BionicFuncId::Gethostname),
+            ("gethostbyaddr",                        BionicFuncId::Gethostbyaddr),
+            ("gzopen",                               BionicFuncId::Gzopen),
+            ("gzread",                               BionicFuncId::Gzread),
+            ("gzgets",                               BionicFuncId::Gzgets),
+            ("gzeof",                                BionicFuncId::Gzeof),
+            ("gzseek",                               BionicFuncId::Gzseek),
+            ("gztell",                               BionicFuncId::Gztell),
+            ("gzclose",                              BionicFuncId::Gzclose),
         ];
 
         for (name, id) in funcs {
@@ -3952,6 +4787,11 @@ impl BionicBridge {
             BionicFuncId::Printf,
             BionicFuncId::Fprintf,
             BionicFuncId::Sscanf,
+            BionicFuncId::Vsscanf,
+            BionicFuncId::Fscanf,
+            BionicFuncId::Atol,
+            BionicFuncId::Atoll,
+            BionicFuncId::Strtoll,
             BionicFuncId::Vprintf,
             BionicFuncId::Vfprintf,
             BionicFuncId::Vsprintf,
@@ -4491,16 +5331,50 @@ impl BionicBridge {
             BionicFuncId::CxaAllocateException,
             BionicFuncId::GxxPersonalityV0,
             BionicFuncId::CxaCallUnexpected,
-            BionicFuncId::DeflateStub,
             BionicFuncId::ExitStub,
             BionicFuncId::Rmdir,
             BionicFuncId::Utime,
-            BionicFuncId::MathClassify,
             BionicFuncId::WideCharStub,
             BionicFuncId::BsdSignal,
             BionicFuncId::PthreadSetschedparam,
             BionicFuncId::Fdopen,
-            BionicFuncId::GzStub,
+            BionicFuncId::Gethostname,
+            BionicFuncId::Gethostbyaddr,
+            BionicFuncId::Crc32,
+            BionicFuncId::Adler32,
+            BionicFuncId::Uncompress,
+            BionicFuncId::Compress,
+            BionicFuncId::Compress2,
+            BionicFuncId::CompressBound,
+            BionicFuncId::InflateInit,
+            BionicFuncId::InflateInit2,
+            BionicFuncId::Inflate,
+            BionicFuncId::InflateReset,
+            BionicFuncId::InflateEnd,
+            BionicFuncId::DeflateInit,
+            BionicFuncId::DeflateInit2,
+            BionicFuncId::Deflate,
+            BionicFuncId::DeflateReset,
+            BionicFuncId::DeflateEnd,
+            BionicFuncId::Gzopen,
+            BionicFuncId::Gzread,
+            BionicFuncId::Gzgets,
+            BionicFuncId::Gzeof,
+            BionicFuncId::Gzseek,
+            BionicFuncId::Gztell,
+            BionicFuncId::Gzclose,
+            BionicFuncId::Fpclassifyd,
+            BionicFuncId::Fpclassifyf,
+            BionicFuncId::Isinf,
+            BionicFuncId::Isinff,
+            BionicFuncId::Isnan,
+            BionicFuncId::Isnanf,
+            BionicFuncId::Rint,
+            BionicFuncId::Rintf,
+            BionicFuncId::Fmaxf,
+            BionicFuncId::Fmax,
+            BionicFuncId::Frexp,
+            BionicFuncId::Modf,
         ] {
             let addr = self.stub_base.add((id as u32) * 8);
             let svc_code = 0xEF00_0000 | (BIONIC_SVC_MAGIC | (id as u32)); // SVC #(BIONIC_SVC_MAGIC | id)
@@ -4527,6 +5401,10 @@ impl BionicBridge {
 
         // Initialize __errno (0)
         mem.write_u32(self.stub_base.add(0x3820), 0)?;
+
+        // Silence / guard dummy function stub (mov r0, #0; bx lr)
+        mem.write_u32(self.stub_base.add(0x3824), 0xE3A0_0000)?;
+        mem.write_u32(self.stub_base.add(0x3828), 0xE12F_FF1E)?;
 
         // Initialize locale strings & localeconv structure
         let locale_str_addr = self.stub_base.add(0x3D00);
@@ -4560,36 +5438,41 @@ impl BionicBridge {
         mem.write_u32(self.stub_base.add(0x4100 + 12), 2)?;
         mem.write_u16(self.stub_base.add(0x4100 + 10), 0x0008)?;
 
-        // Bionic exports `const char *_ctype_`, `const short *_tolower_tab_`, `const short *_toupper_tab_`
-        // as pointer variables that point to their respective tables (_C_ctype_ + 1).
-        mem.write_u32(self.stub_base.add(0x41e0), self.stub_base.add(0x4201).as_u32())?;
-        mem.write_u32(self.stub_base.add(0x41e4), self.stub_base.add(0x4401).as_u32())?;
-        mem.write_u32(self.stub_base.add(0x41e8), self.stub_base.add(0x4601).as_u32())?;
+        // Legacy Bionic inline functions use (_ctype_ + 1)[c] and likewise
+        // for the case tables. The exported pointers must include the EOF slot.
+        mem.write_u32(self.stub_base.add(0x41e0), self.stub_base.add(0x4200).as_u32())?;
+        mem.write_u32(self.stub_base.add(0x41e4), self.stub_base.add(0x4320).as_u32())?;
+        mem.write_u32(self.stub_base.add(0x41e8), self.stub_base.add(0x4540).as_u32())?;
 
-        // Initialize _ctype_ table (257 bytes at 0x4200)
+        // Initialize _ctype_ table (257 bytes at 0x4200..0x4301)
         let mut ctype_table = vec![0u8; 257];
         for c in 0..=255u8 {
             let mut flags = 0u8;
             if c.is_ascii_uppercase() { flags |= 0x01; }
             if c.is_ascii_lowercase() { flags |= 0x02; }
             if c.is_ascii_digit() { flags |= 0x04; }
-            if c == b' ' || (c >= 0x09 && c <= 0x0D) { flags |= 0x08 | 0x80; }
+            if c == b' ' || (0x09..=0x0D).contains(&c) { flags |= 0x08; }
+            if c == b' ' { flags |= 0x80; }
             if c.is_ascii_punctuation() { flags |= 0x10; }
             if c.is_ascii_control() { flags |= 0x20; }
-            if c.is_ascii_hexdigit() { flags |= 0x40; }
+            if c.is_ascii_hexdigit() && !c.is_ascii_digit() { flags |= 0x40; }
             ctype_table[c as usize + 1] = flags;
         }
         mem.write_bytes(self.stub_base.add(0x4200), &ctype_table)?;
 
-        // Initialize _tolower_tab_ and _toupper_tab_ (257 bytes each)
-        let mut tolower_tab = vec![0u8; 257];
-        let mut toupper_tab = vec![0u8; 257];
+        // Initialize _tolower_tab_ (0x4320..0x4522) and _toupper_tab_ (0x4540..0x4742)
+        // Each entry is `i16` (index 0 = EOF = -1; indices 1..=256 = chars 0..=255), safely below 0x4800.
+        let mut tolower_tab = vec![0u8; 257 * 2];
+        let mut toupper_tab = vec![0u8; 257 * 2];
+        tolower_tab[0..2].copy_from_slice(&(-1i16).to_le_bytes());
+        toupper_tab[0..2].copy_from_slice(&(-1i16).to_le_bytes());
         for c in 0..=255u8 {
-            tolower_tab[c as usize + 1] = c.to_ascii_lowercase();
-            toupper_tab[c as usize + 1] = c.to_ascii_uppercase();
+            let off = (c as usize + 1) * 2;
+            tolower_tab[off..off + 2].copy_from_slice(&(c.to_ascii_lowercase() as i16).to_le_bytes());
+            toupper_tab[off..off + 2].copy_from_slice(&(c.to_ascii_uppercase() as i16).to_le_bytes());
         }
-        mem.write_bytes(self.stub_base.add(0x4400), &tolower_tab)?;
-        mem.write_bytes(self.stub_base.add(0x4600), &toupper_tab)?;
+        mem.write_bytes(self.stub_base.add(0x4320), &tolower_tab)?;
+        mem.write_bytes(self.stub_base.add(0x4540), &toupper_tab)?;
 
         // Initialize _OBJC_CLASS_NXConstantString dummy struct at 0x4800
         let nx_addr = self.stub_base.add(0x4800);
@@ -4626,6 +5509,9 @@ impl BionicBridge {
             BionicFuncId::Malloc => {
                 let size = cpu.reg(Reg::R0);
                 let ptr = self.alloc_guest_memory(size, 8, mem);
+                if ptr.as_u32() == 0 {
+                    self.write_errno(mem, 12); // ENOMEM
+                }
                 cpu.set_reg(Reg::R0, ptr.as_u32());
             }
             BionicFuncId::Free => {
@@ -4636,8 +5522,17 @@ impl BionicBridge {
             BionicFuncId::Calloc => {
                 let num = cpu.reg(Reg::R0);
                 let size = cpu.reg(Reg::R1);
-                let total = num.wrapping_mul(size);
+                let Some(total) = num.checked_mul(size) else {
+                    self.write_errno(mem, 12); // ENOMEM
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                };
                 let ptr = self.alloc_guest_memory(total, 8, mem);
+                if ptr.as_u32() == 0 {
+                    self.write_errno(mem, 12); // ENOMEM
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                }
                 const ZEROES: [u8; 1024] = [0u8; 1024];
                 let mut remaining = total as usize;
                 let mut cur = ptr;
@@ -4654,6 +5549,9 @@ impl BionicBridge {
                 let new_size = cpu.reg(Reg::R1);
                 if old_ptr.as_u32() == 0 {
                     let ptr = self.alloc_guest_memory(new_size, 8, mem);
+                    if ptr.as_u32() == 0 {
+                        self.write_errno(mem, 12);
+                    }
                     cpu.set_reg(Reg::R0, ptr.as_u32());
                 } else if new_size == 0 {
                     self.free_guest_memory(old_ptr.as_u32());
@@ -4666,6 +5564,11 @@ impl BionicBridge {
                         cpu.set_reg(Reg::R0, old_ptr.as_u32());
                     } else {
                         let new_ptr = self.alloc_guest_memory(new_size, 8, mem);
+                        if new_ptr.as_u32() == 0 {
+                            self.write_errno(mem, 12);
+                            cpu.set_reg(Reg::R0, 0);
+                            return Ok(true);
+                        }
                         let copy_len = (old_size.min(new_size)) as usize;
                         if copy_len > 0 {
                             let mut buf = [0u8; 2048];
@@ -4922,11 +5825,13 @@ impl BionicBridge {
                     self.heap_current = self.heap_current.add(stack_size);
                     let _ = mem.commit_range(p, stack_size as usize);
                     p
-                } else {
-                    let p = self.mmap_current;
-                    self.mmap_current = self.mmap_current.add(stack_size);
+                } else if let Some(p) = self.alloc_mmap_bytes(stack_size, 0x1000, true) {
                     let _ = mem.commit_range(p, stack_size as usize);
                     p
+                } else {
+                    self.next_thread_id -= 1;
+                    cpu.set_reg(Reg::R0, 11); // EAGAIN
+                    return Ok(true);
                 };
                 let stack_top = stack_base.add(stack_size - 8);
 
@@ -4936,11 +5841,13 @@ impl BionicBridge {
                     self.heap_current = self.heap_current.add(1024);
                     let _ = mem.commit_range(p, 1024);
                     p
-                } else {
-                    let p = self.mmap_current;
-                    self.mmap_current = self.mmap_current.add(1024);
+                } else if let Some(p) = self.alloc_mmap_bytes(1024, 0x1000, true) {
                     let _ = mem.commit_range(p, 1024);
                     p
+                } else {
+                    self.next_thread_id -= 1;
+                    cpu.set_reg(Reg::R0, 12); // ENOMEM
+                    return Ok(true);
                 };
 
                 let desc = ThreadDescriptor {
@@ -5311,7 +6218,9 @@ impl BionicBridge {
                     };
                     let basename = filename.rsplit('/').next().unwrap_or(&filename);
 
-                    if matches!(
+                    if self.properties.is_library_silenced(basename) {
+                        cpu.set_reg(Reg::R0, 0xB100_511E);
+                    } else if matches!(
                         basename,
                         "libc.so"
                             | "libm.so"
@@ -5332,8 +6241,10 @@ impl BionicBridge {
                     ) {
                         cpu.set_reg(Reg::R0, 0xB100_0001);
                     } else if let Some((h, _)) = self.dso_registry.find_by_soname(basename) {
+                        *self.dso_refcounts.entry(h).or_insert(0) += 1;
                         cpu.set_reg(Reg::R0, h);
                     } else if let Some((h, _)) = self.dso_registry.find_by_soname(&filename) {
+                        *self.dso_refcounts.entry(h).or_insert(0) += 1;
                         cpu.set_reg(Reg::R0, h);
                     } else {
                         let candidates = [
@@ -5357,23 +6268,40 @@ impl BionicBridge {
                                 });
                                 cpu.set_reg(Reg::R0, 0);
                             } else {
-                                let base = GuestAddr::new(
-                                    (self.mmap_current.as_u32() + 0xFFFF) & !0xFFFF,
-                                );
-                                match walzer32_elf::ElfLoader::load(&elf_bytes, base, mem, self) {
-                                    Ok(loaded) => {
-                                        let aligned_end =
-                                            base.as_u32() + ((loaded.total_size as u32 + 0xFFFF) & !0xFFFF);
-                                        self.mmap_current = GuestAddr::new(aligned_end);
-                                        let handle = self.dso_registry.register(loaded);
-                                        cpu.set_reg(Reg::R0, handle);
-                                    }
-                                    Err(e) => {
-                                        self.last_dlerror = Some(format!(
-                                            "dlopen failed loading \"{}\": {}",
-                                            filename, e
-                                        ));
-                                        cpu.set_reg(Reg::R0, 0);
+                                let base_u32 = self.current_mmap_cursor().saturating_add(0xFFFF) & !0xFFFF;
+                                let base = GuestAddr::new(base_u32);
+                                if base_u32 >= self.mmap_limit.as_u32() {
+                                    self.last_dlerror = Some(format!(
+                                        "dlopen failed loading \"{}\": mmap limit exceeded",
+                                        filename
+                                    ));
+                                    cpu.set_reg(Reg::R0, 0);
+                                } else {
+                                    match walzer32_elf::ElfLoader::load(&elf_bytes, base, mem, self) {
+                                        Ok(loaded) => {
+                                            let aligned_end = base
+                                                .as_u32()
+                                                .saturating_add((loaded.total_size as u32).saturating_add(0xFFFF) & !0xFFFF);
+                                            if aligned_end > self.mmap_limit.as_u32() {
+                                                self.last_dlerror = Some(format!(
+                                                    "dlopen failed loading \"{}\": image exceeds mmap limit",
+                                                    filename
+                                                ));
+                                                cpu.set_reg(Reg::R0, 0);
+                                            } else {
+                                                self.advance_mmap_cursor(aligned_end);
+                                                let handle = self.dso_registry.register(loaded);
+                                                self.dso_refcounts.insert(handle, 1);
+                                                cpu.set_reg(Reg::R0, handle);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            self.last_dlerror = Some(format!(
+                                                "dlopen failed loading \"{}\": {}",
+                                                filename, e
+                                            ));
+                                            cpu.set_reg(Reg::R0, 0);
+                                        }
                                     }
                                 }
                             }
@@ -5390,7 +6318,9 @@ impl BionicBridge {
                 let symbol_ptr = GuestAddr::new(cpu.reg(Reg::R1));
                 let sym_name = Self::read_c_string(mem, symbol_ptr)?;
 
-                let resolved = if handle == RTLD_DEFAULT || handle == 0xFFFF_FFFF {
+                let resolved = if handle == 0xB100_511E || self.properties.is_library_silenced(&sym_name) {
+                    Some(self.stub_base.add(0x3824))
+                } else if handle == RTLD_DEFAULT || handle == 0xFFFF_FFFF {
                     self.dso_registry
                         .dlsym(RTLD_DEFAULT, &sym_name, None)
                         .or_else(|| self.symbol_table.get(&sym_name).copied())
@@ -5414,10 +6344,18 @@ impl BionicBridge {
             }
             BionicFuncId::Dlclose => {
                 let handle = cpu.reg(Reg::R0);
-                if handle == RTLD_DEFAULT
-                    || handle == 0xB100_0001
-                    || self.dso_registry.get(handle).is_some()
-                {
+                if handle == RTLD_DEFAULT || handle == 0xB100_0001 || handle == 0xB100_511E {
+                    cpu.set_reg(Reg::R0, 0);
+                } else if let Some(rc) = self.dso_refcounts.get_mut(&handle) {
+                    if *rc > 0 {
+                        *rc -= 1;
+                        cpu.set_reg(Reg::R0, 0);
+                    } else {
+                        self.last_dlerror = Some(format!("library handle {} already closed", handle));
+                        cpu.set_reg(Reg::R0, u32::MAX);
+                    }
+                } else if self.dso_registry.get(handle).is_some() {
+                    self.dso_refcounts.insert(handle, 0);
                     cpu.set_reg(Reg::R0, 0);
                 } else {
                     self.last_dlerror = Some(format!("invalid library handle {}", handle));
@@ -5966,28 +6904,40 @@ impl BionicBridge {
             BionicFuncId::Socketpair => {
                 let domain = cpu.reg(Reg::R0) as i32;
                 let sock_type = cpu.reg(Reg::R1) as i32;
-                let _proto = cpu.reg(Reg::R2);
+                let proto = cpu.reg(Reg::R2) as i32;
                 let sv_ptr = GuestAddr::new(cpu.reg(Reg::R3));
 
                 if sv_ptr.as_u32() != 0 {
-                    let fd1 = self.next_socket_fd;
-                    self.next_socket_fd += 1;
-                    let fd2 = self.next_socket_fd;
-                    self.next_socket_fd += 1;
-
+                    let fd1 = self.alloc_guest_fd();
                     self.socket_fds.insert(fd1, (domain, sock_type, true));
+                    let fd2 = self.alloc_guest_fd();
                     self.socket_fds.insert(fd2, (domain, sock_type, true));
+
+                    let mut s1 = GuestSocketState::new(domain, sock_type, proto);
+                    s1.connected = true;
+                    s1.backing = HostSocketBacking::SyntheticConnected {
+                        rx_buf: VecDeque::new(),
+                        peer_fd: Some(fd2),
+                    };
+                    let mut s2 = GuestSocketState::new(domain, sock_type, proto);
+                    s2.connected = true;
+                    s2.backing = HostSocketBacking::SyntheticConnected {
+                        rx_buf: VecDeque::new(),
+                        peer_fd: Some(fd1),
+                    };
+                    self.host_sockets.insert(fd1, s1);
+                    self.host_sockets.insert(fd2, s2);
 
                     mem.write_u32(sv_ptr, fd1)?;
                     mem.write_u32(sv_ptr.add(4), fd2)?;
                     cpu.set_reg(Reg::R0, 0);
                 } else {
+                    self.write_errno(mem, 14); // EFAULT
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
                 }
             }
             BionicFuncId::EpollCreate | BionicFuncId::EpollCreate1 => {
-                let epfd = self.next_socket_fd;
-                self.next_socket_fd += 1;
+                let epfd = self.alloc_guest_fd();
                 self.epoll_fds.insert(epfd, Vec::new());
                 cpu.set_reg(Reg::R0, epfd);
             }
@@ -6042,28 +6992,76 @@ impl BionicBridge {
                 }
             }
             BionicFuncId::EpollWait | BionicFuncId::EpollPwait => {
-                let epfd = cpu.reg(Reg::R0);
+                let epfd = self.resolve_fd(cpu.reg(Reg::R0));
                 let events_ptr = GuestAddr::new(cpu.reg(Reg::R1));
                 let maxevents = cpu.reg(Reg::R2);
+                let timeout_ms = cpu.reg(Reg::R3) as i32;
 
-                if let Some(regs) = self.epoll_fds.get(&epfd) {
-                    let count = regs.len().min(maxevents as usize);
-                    for (i, r) in regs.iter().take(count).enumerate() {
-                        let slot = events_ptr.add((i as u32) * 12);
-                        mem.write_u32(slot, r.events)?;
-                        mem.write_u32(slot.add(4), r.data as u32)?;
-                        mem.write_u32(slot.add(8), (r.data >> 32) as u32)?;
-                    }
-                    cpu.set_reg(Reg::R0, count as u32);
-                } else {
+                if !self.epoll_fds.contains_key(&epfd) || events_ptr.as_u32() == 0 || maxevents == 0 {
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                } else {
+                    let regs = self.epoll_fds.get(&epfd).cloned().unwrap_or_default();
+                    let wait_cap = if timeout_ms < 0 {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_millis((timeout_ms as u64).min(5000))
+                    };
+                    let deadline = Instant::now() + wait_cap;
+                    let mut ready_events: Vec<(u32, u64)> = Vec::new();
+                    loop {
+                        ready_events.clear();
+                        for r in &regs {
+                            let ev = self.check_fd_readiness(r.fd, r.events);
+                            if ev != 0 {
+                                ready_events.push((ev, r.data));
+                                if ready_events.len() >= maxevents as usize {
+                                    break;
+                                }
+                            }
+                        }
+                        if !ready_events.is_empty() || regs.is_empty() || timeout_ms == 0 || Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    for (i, (ev, data)) in ready_events.iter().enumerate() {
+                        let slot = events_ptr.add((i as u32) * 12);
+                        mem.write_u32(slot, *ev)?;
+                        mem.write_u32(slot.add(4), *data as u32)?;
+                        mem.write_u32(slot.add(8), (*data >> 32) as u32)?;
+                    }
+                    cpu.set_reg(Reg::R0, ready_events.len() as u32);
                 }
             }
             BionicFuncId::Pselect => {
-                cpu.set_reg(Reg::R0, 0);
+                let nfds = cpu.reg(Reg::R0);
+                let readfds = GuestAddr::new(cpu.reg(Reg::R1));
+                let writefds = GuestAddr::new(cpu.reg(Reg::R2));
+                let exceptfds = GuestAddr::new(cpu.reg(Reg::R3));
+                let tmo_sp = mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(0);
+                let timeout_ms = if tmo_sp != 0 {
+                    let sec = mem.read_u32(GuestAddr::new(tmo_sp)).unwrap_or(0) as u64;
+                    let nsec = mem.read_u32(GuestAddr::new(tmo_sp + 4)).unwrap_or(0) as u64;
+                    (sec.saturating_mul(1000)).saturating_add(nsec / 1_000_000).min(5000) as i32
+                } else {
+                    0
+                };
+                let count = self.run_select_poll(nfds, readfds, writefds, exceptfds, timeout_ms, mem)?;
+                cpu.set_reg(Reg::R0, count);
             }
             BionicFuncId::Ppoll => {
-                cpu.set_reg(Reg::R0, 0);
+                let fds_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                let nfds = cpu.reg(Reg::R1);
+                let tmo_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                let timeout_ms = if fds_ptr.as_u32() != 0 && tmo_ptr.as_u32() != 0 {
+                    let sec = mem.read_u32(tmo_ptr).unwrap_or(0) as u64;
+                    let nsec = mem.read_u32(tmo_ptr.add(4)).unwrap_or(0) as u64;
+                    (sec.saturating_mul(1000)).saturating_add(nsec / 1_000_000).min(5000) as i32
+                } else {
+                    0
+                };
+                let count = self.run_poll_fds(fds_ptr, nfds, timeout_ms, mem)?;
+                cpu.set_reg(Reg::R0, count);
             }
 
             // High-Resolution Timers & POSIX Signals Extensions (Stage 72)
@@ -6353,9 +7351,9 @@ impl BionicBridge {
             BionicFuncId::Pipe2 => {
                 let arr_ptr = GuestAddr::new(cpu.reg(Reg::R0));
                 let _flags = cpu.reg(Reg::R1);
-                let read_fd  = self.next_pipe_fd;
-                let write_fd = self.next_pipe_fd + 1;
-                self.next_pipe_fd += 2;
+                let read_fd = self.alloc_guest_fd();
+                self.pipe_fds.insert(read_fd, (0, Vec::new()));
+                let write_fd = self.alloc_guest_fd();
                 self.pipe_fds.insert(read_fd, (write_fd, Vec::new()));
                 if arr_ptr.as_u32() != 0 {
                     mem.write_u32(arr_ptr, read_fd)?;
@@ -6370,7 +7368,8 @@ impl BionicBridge {
                 if old_fd == new_fd {
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF); // EINVAL per POSIX
                 } else {
-                    cpu.set_reg(Reg::R0, new_fd);
+                    let res_fd = self.duplicate_guest_fd(old_fd, Some(new_fd));
+                    cpu.set_reg(Reg::R0, res_fd);
                 }
             }
             BionicFuncId::Statfs | BionicFuncId::Statfs64 | BionicFuncId::Fstatfs | BionicFuncId::Fstatfs64 |
@@ -6614,8 +7613,7 @@ impl BionicBridge {
             BionicFuncId::Eventfd => {
                 let initval = cpu.reg(Reg::R0);
                 let flags = cpu.reg(Reg::R1);
-                let fd = self.next_eventfd;
-                self.next_eventfd += 1;
+                let fd = self.alloc_guest_fd();
                 self.eventfd_table.insert(fd, (initval as u64, flags));
                 cpu.set_reg(Reg::R0, fd);
             }
@@ -6878,7 +7876,12 @@ impl BionicBridge {
                 cpu.set_reg(Reg::R0, 0);
             }
             // Advanced Signal Masking & Extended Pthread APIs (Stage 81)
-            BionicFuncId::Sigqueue | BionicFuncId::PthreadKill => {
+            BionicFuncId::PthreadKill => {
+                let thread = cpu.reg(Reg::R0);
+                self.thread_coordinator.interrupt(thread);
+                cpu.set_reg(Reg::R0, 0);
+            }
+            BionicFuncId::Sigqueue => {
                 cpu.set_reg(Reg::R0, 0);
             }
             BionicFuncId::PthreadSetnameNp => {
@@ -8285,8 +9288,7 @@ impl BionicBridge {
             }
             BionicFuncId::TimerfdCreate => {
                 let clockid = cpu.reg(Reg::R0);
-                let fd = self.next_timerfd;
-                self.next_timerfd += 1;
+                let fd = self.alloc_guest_fd();
                 self.timerfd_table.insert(fd, (clockid, 0, 0, 0, 0, 0));
                 cpu.set_reg(Reg::R0, fd);
             }
@@ -9553,8 +10555,7 @@ impl BionicBridge {
 
             // Linux Inotify & Signal FD Subsystem (Stage 96)
             BionicFuncId::InotifyInit => {
-                let fd = self.next_inotify_fd;
-                self.next_inotify_fd += 1;
+                let fd = self.alloc_guest_fd();
                 self.inotify_instances.insert(fd, InotifyInstance {
                     flags: 0,
                     watches: HashMap::new(),
@@ -9565,8 +10566,7 @@ impl BionicBridge {
             }
             BionicFuncId::InotifyInit1 => {
                 let flags = cpu.reg(Reg::R0) as i32;
-                let fd = self.next_inotify_fd;
-                self.next_inotify_fd += 1;
+                let fd = self.alloc_guest_fd();
                 self.inotify_instances.insert(fd, InotifyInstance {
                     flags,
                     watches: HashMap::new(),
@@ -9632,9 +10632,7 @@ impl BionicBridge {
                     0
                 };
                 let target_fd = if fd == u32::MAX {
-                    let new_fd = self.next_signalfd;
-                    self.next_signalfd += 1;
-                    new_fd
+                    self.alloc_guest_fd()
                 } else {
                     fd
                 };
@@ -9644,8 +10642,7 @@ impl BionicBridge {
             BionicFuncId::Eventfd2 => {
                 let initval = cpu.reg(Reg::R0) as u64;
                 let flags = cpu.reg(Reg::R1);
-                let fd = self.next_eventfd;
-                self.next_eventfd += 1;
+                let fd = self.alloc_guest_fd();
                 self.eventfd_table.insert(fd, (initval, flags));
                 cpu.set_reg(Reg::R0, fd);
             }
@@ -10104,8 +11101,23 @@ impl BionicBridge {
                             _ => 4usize,
                         };
                         let stride = width;
-                        let byte_size = (stride as usize) * (height as usize) * (layers as usize) * bpp;
-                        let data_addr = self.heap_alloc(byte_size as u32);
+                        let Some(byte_size) = (stride as usize)
+                            .checked_mul(height as usize)
+                            .and_then(|v| v.checked_mul(layers as usize))
+                            .and_then(|v| v.checked_mul(bpp))
+                        else {
+                            cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                            return Ok(true);
+                        };
+                        let Some(alloc_u32) = u32::try_from(byte_size).ok() else {
+                            cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
+                            return Ok(true);
+                        };
+                        let data_addr = self.alloc_guest_memory(alloc_u32, 16, mem);
+                        if data_addr.as_u32() == 0 {
+                            cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
+                            return Ok(true);
+                        }
 
                         // Zero buffer memory
                         let zero_chunk = vec![0u8; 1024];
@@ -10157,7 +11169,9 @@ impl BionicBridge {
                     }
                 }
                 if should_remove {
-                    self.hw_buffers.remove(&handle);
+                    if let Some(removed) = self.hw_buffers.remove(&handle) {
+                        self.free_guest_memory(removed.data_addr.as_u32());
+                    }
                 }
             }
             BionicFuncId::AHardwareBufferDescribe => {
@@ -11110,37 +12124,44 @@ impl BionicBridge {
                 };
                 cpu.set_reg(Reg::R0, res);
             }
-            BionicFuncId::Strtol => {
+            BionicFuncId::Strtol | BionicFuncId::Strtoul | BionicFuncId::Strtoll | BionicFuncId::Strtoull => {
                 let s_addr = GuestAddr::new(cpu.reg(Reg::R0));
                 let endptr_addr = GuestAddr::new(cpu.reg(Reg::R1));
                 let base = cpu.reg(Reg::R2);
-                let s = Self::read_c_string(mem, s_addr)?;
-                let trimmed = s.trim_start();
-                let consumed_ws = s.len() - trimmed.len();
-                let (res, consumed) = parse_strtol(trimmed, base);
-                if endptr_addr.as_u32() != 0 {
-                    mem.write_u32(endptr_addr, s_addr.as_u32() + (consumed_ws + consumed) as u32)?;
+                let s = if s_addr.as_u32() != 0 {
+                    Self::read_c_string(mem, s_addr).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let (signed, is_64) = match func_id {
+                    BionicFuncId::Strtol => (true, false),
+                    BionicFuncId::Strtoul => (false, false),
+                    BionicFuncId::Strtoll => (true, true),
+                    BionicFuncId::Strtoull => (false, true),
+                    _ => unreachable!(),
+                };
+                let (lo, hi, consumed) = eval_c_int_from_cstr(&s, base, signed, is_64);
+                if endptr_addr.as_u32() != 0 && s_addr.as_u32() != 0 {
+                    mem.write_u32(endptr_addr, s_addr.as_u32() + consumed as u32)?;
                 }
-                cpu.set_reg(Reg::R0, res as u32);
-            }
-            BionicFuncId::Strtoul => {
-                let s_addr = GuestAddr::new(cpu.reg(Reg::R0));
-                let endptr_addr = GuestAddr::new(cpu.reg(Reg::R1));
-                let base = cpu.reg(Reg::R2);
-                let s = Self::read_c_string(mem, s_addr)?;
-                let trimmed = s.trim_start();
-                let consumed_ws = s.len() - trimmed.len();
-                let (res, consumed) = parse_strtoul(trimmed, base);
-                if endptr_addr.as_u32() != 0 {
-                    mem.write_u32(endptr_addr, s_addr.as_u32() + (consumed_ws + consumed) as u32)?;
+                cpu.set_reg(Reg::R0, lo);
+                if let Some(hi_val) = hi {
+                    cpu.set_reg(Reg::R1, hi_val);
                 }
-                cpu.set_reg(Reg::R0, res);
             }
-            BionicFuncId::Atoi => {
+            BionicFuncId::Atoi | BionicFuncId::Atol | BionicFuncId::Atoll => {
                 let s_addr = GuestAddr::new(cpu.reg(Reg::R0));
-                let s = Self::read_c_string(mem, s_addr)?;
-                let val = s.trim().parse::<i32>().unwrap_or(0);
-                cpu.set_reg(Reg::R0, val as u32);
+                let s = if s_addr.as_u32() != 0 {
+                    Self::read_c_string(mem, s_addr).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let is_64 = func_id == BionicFuncId::Atoll;
+                let (lo, hi, _) = eval_c_int_from_cstr(&s, 10, true, is_64);
+                cpu.set_reg(Reg::R0, lo);
+                if let Some(hi_val) = hi {
+                    cpu.set_reg(Reg::R1, hi_val);
+                }
             }
             BionicFuncId::Snprintf => {
                 let buf_addr = GuestAddr::new(cpu.reg(Reg::R0));
@@ -11729,130 +12750,399 @@ impl BionicBridge {
                 // socket(domain, type, protocol) -> fd or -1
                 let domain = cpu.reg(Reg::R0) as i32;
                 let sock_type = cpu.reg(Reg::R1) as i32;
-                // Allocate a guest FD; record (domain, type, not-connected)
-                let fd = self.next_socket_fd;
-                self.next_socket_fd += 1;
+                let protocol = cpu.reg(Reg::R2) as i32;
+                let fd = self.alloc_guest_fd();
                 self.socket_fds.insert(fd, (domain, sock_type, false));
+                self.host_sockets
+                    .insert(fd, GuestSocketState::new(domain, sock_type, protocol));
                 cpu.set_reg(Reg::R0, fd);
             }
             BionicFuncId::SocketConnect => {
                 // connect(sockfd, addr, addrlen) -> 0 or -1
-                let fd = cpu.reg(Reg::R0);
-                if let Some(entry) = self.socket_fds.get_mut(&fd) {
-                    entry.2 = true; // mark connected
-                    cpu.set_reg(Reg::R0, 0);
+                let fd = self.resolve_fd(cpu.reg(Reg::R0));
+                let addr_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let addrlen = cpu.reg(Reg::R2);
+                let parsed = read_guest_sockaddr(mem, addr_ptr, addrlen)?;
+                if !self.host_sockets.contains_key(&fd) && !self.socket_fds.contains_key(&fd) {
+                    self.write_errno(mem, 9); // EBADF
+                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                } else if let Some(target_addr) = parsed.filter(|a| a.port() != 0) {
+                    let sock_type = self.host_sockets.get(&fd).map(|s| s.sock_type).unwrap_or(SOCK_STREAM);
+                    let nonblocking = self.host_sockets.get(&fd).map(|s| s.nonblocking).unwrap_or(false);
+                    if sock_type == SOCK_DGRAM {
+                        let existing_udp = match self.host_sockets.get(&fd).map(|s| &s.backing) {
+                            Some(HostSocketBacking::UdpSocket(u)) => u.try_clone().ok(),
+                            _ => None,
+                        };
+                        let bind_target = if target_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                        let udp_res = match existing_udp {
+                            Some(u) => Ok(u),
+                            None => UdpSocket::bind(bind_target),
+                        };
+                        match udp_res.and_then(|u| {
+                            u.connect(target_addr)?;
+                            let _ = u.set_nonblocking(nonblocking);
+                            Ok(u)
+                        }) {
+                            Ok(u) => {
+                                if let Some(s) = self.host_sockets.get_mut(&fd) {
+                                    s.connected = true;
+                                    s.so_error = 0;
+                                    s.backing = HostSocketBacking::UdpSocket(u);
+                                }
+                                if let Some(e) = self.socket_fds.get_mut(&fd) {
+                                    e.2 = true;
+                                }
+                                cpu.set_reg(Reg::R0, 0);
+                            }
+                            Err(e) => {
+                                let err = io_error_to_errno(&e);
+                                self.write_errno(mem, err);
+                                if let Some(s) = self.host_sockets.get_mut(&fd) {
+                                    s.so_error = err;
+                                }
+                                cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                            }
+                        }
+                    } else {
+                        let connect_timeout = Duration::from_secs(5);
+                        match TcpStream::connect_timeout(&target_addr, connect_timeout) {
+                            Ok(stream) => {
+                                if let Some(s) = self.host_sockets.get_mut(&fd) {
+                                    if let Some(ms) = s.rcv_timeout_ms {
+                                        let _ = stream.set_read_timeout(Some(Duration::from_millis(ms)));
+                                    }
+                                    if let Some(ms) = s.snd_timeout_ms {
+                                        let _ = stream.set_write_timeout(Some(Duration::from_millis(ms)));
+                                    }
+                                    let _ = stream.set_nonblocking(s.nonblocking);
+                                    s.connected = true;
+                                    s.so_error = 0;
+                                    s.backing = HostSocketBacking::TcpStream(stream);
+                                }
+                                if let Some(e) = self.socket_fds.get_mut(&fd) {
+                                    e.2 = true;
+                                }
+                                cpu.set_reg(Reg::R0, 0);
+                            }
+                            Err(e) => {
+                                let err = io_error_to_errno(&e);
+                                self.write_errno(mem, err);
+                                if let Some(s) = self.host_sockets.get_mut(&fd) {
+                                    s.so_error = err;
+                                }
+                                cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                            }
+                        }
+                    }
                 } else {
-                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF); // -1 EBADF
+                    if let Some(s) = self.host_sockets.get_mut(&fd) {
+                        s.connected = true;
+                    }
+                    if let Some(e) = self.socket_fds.get_mut(&fd) {
+                        e.2 = true;
+                    }
+                    cpu.set_reg(Reg::R0, 0);
                 }
             }
             BionicFuncId::SocketBind => {
                 // bind(sockfd, addr, addrlen) -> 0 or -1
-                let fd = cpu.reg(Reg::R0);
-                if self.socket_fds.contains_key(&fd) {
-                    cpu.set_reg(Reg::R0, 0);
-                } else {
+                let fd = self.resolve_fd(cpu.reg(Reg::R0));
+                let addr_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let addrlen = cpu.reg(Reg::R2);
+                let parsed = read_guest_sockaddr(mem, addr_ptr, addrlen)?;
+                if !self.host_sockets.contains_key(&fd) && !self.socket_fds.contains_key(&fd) {
+                    self.write_errno(mem, 9);
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                } else if let Some(bind_addr) = parsed {
+                    let sock_type = self.host_sockets.get(&fd).map(|s| s.sock_type).unwrap_or(SOCK_STREAM);
+                    let nonblocking = self.host_sockets.get(&fd).map(|s| s.nonblocking).unwrap_or(false);
+                    if sock_type == SOCK_DGRAM {
+                        match UdpSocket::bind(bind_addr) {
+                            Ok(u) => {
+                                let _ = u.set_nonblocking(nonblocking);
+                                if let Some(s) = self.host_sockets.get_mut(&fd) {
+                                    s.backing = HostSocketBacking::UdpSocket(u);
+                                    s.so_error = 0;
+                                }
+                                cpu.set_reg(Reg::R0, 0);
+                            }
+                            Err(e) => {
+                                self.write_errno(mem, io_error_to_errno(&e));
+                                cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                            }
+                        }
+                    } else {
+                        match TcpListener::bind(bind_addr) {
+                            Ok(listener) => {
+                                let _ = listener.set_nonblocking(nonblocking);
+                                if let Some(s) = self.host_sockets.get_mut(&fd) {
+                                    s.backing = HostSocketBacking::TcpListener(listener);
+                                    s.so_error = 0;
+                                }
+                                cpu.set_reg(Reg::R0, 0);
+                            }
+                            Err(e) => {
+                                self.write_errno(mem, io_error_to_errno(&e));
+                                cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                            }
+                        }
+                    }
+                } else {
+                    cpu.set_reg(Reg::R0, 0);
                 }
             }
             BionicFuncId::SocketListen => {
                 // listen(sockfd, backlog) -> 0 or -1
-                let fd = cpu.reg(Reg::R0);
-                if self.socket_fds.contains_key(&fd) {
+                let fd = self.resolve_fd(cpu.reg(Reg::R0));
+                if let Some(s) = self.host_sockets.get(&fd) {
+                    s.apply_nonblocking();
+                    cpu.set_reg(Reg::R0, 0);
+                } else if self.socket_fds.contains_key(&fd) {
                     cpu.set_reg(Reg::R0, 0);
                 } else {
+                    self.write_errno(mem, 9);
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
                 }
             }
             BionicFuncId::SocketAccept => {
                 // accept(sockfd, addr, addrlen) -> new_fd or -1
-                let fd = cpu.reg(Reg::R0);
-                if self.socket_fds.contains_key(&fd) {
-                    let new_fd = self.next_socket_fd;
-                    self.next_socket_fd += 1;
-                    let entry = *self.socket_fds.get(&fd).unwrap();
-                    self.socket_fds.insert(new_fd, (entry.0, entry.1, true));
-                    cpu.set_reg(Reg::R0, new_fd);
-                } else {
+                let fd = self.resolve_fd(cpu.reg(Reg::R0));
+                let addr_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let addrlen_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                if !self.host_sockets.contains_key(&fd) && !self.socket_fds.contains_key(&fd) {
+                    self.write_errno(mem, 9);
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                } else {
+                    enum AcceptResult {
+                        Real(TcpStream, SocketAddr, i32, i32, i32),
+                        Err(u32),
+                        Synthetic(i32, i32),
+                    }
+                    let accept_res = match self.host_sockets.get_mut(&fd) {
+                        Some(s) => {
+                            if let Some((stream, peer)) = s.pending_accept.take() {
+                                AcceptResult::Real(stream, peer, s.domain, s.sock_type, s.protocol)
+                            } else if let HostSocketBacking::TcpListener(ref listener) = s.backing {
+                                match listener.accept() {
+                                    Ok((stream, peer)) => {
+                                        AcceptResult::Real(stream, peer, s.domain, s.sock_type, s.protocol)
+                                    }
+                                    Err(e) => AcceptResult::Err(io_error_to_errno(&e)),
+                                }
+                            } else {
+                                AcceptResult::Synthetic(s.domain, s.sock_type)
+                            }
+                        }
+                        None => {
+                            let entry = self.socket_fds[&fd];
+                            AcceptResult::Synthetic(entry.0, entry.1)
+                        }
+                    };
+                    match accept_res {
+                        AcceptResult::Real(stream, peer, dom, stype, proto) => {
+                            let new_fd = self.alloc_guest_fd();
+                            let mut child = GuestSocketState::new(dom, stype, proto);
+                            child.connected = true;
+                            child.backing = HostSocketBacking::TcpStream(stream);
+                            self.host_sockets.insert(new_fd, child);
+                            self.socket_fds.insert(new_fd, (dom, stype, true));
+                            if addr_ptr.as_u32() != 0 {
+                                write_guest_sockaddr(mem, addr_ptr, addrlen_ptr, peer)?;
+                            }
+                            cpu.set_reg(Reg::R0, new_fd);
+                        }
+                        AcceptResult::Err(err) => {
+                            self.write_errno(mem, err);
+                            cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                        }
+                        AcceptResult::Synthetic(dom, stype) => {
+                            let new_fd = self.alloc_guest_fd();
+                            let mut child = GuestSocketState::new(dom, stype, 0);
+                            child.connected = true;
+                            self.host_sockets.insert(new_fd, child);
+                            self.socket_fds.insert(new_fd, (dom, stype, true));
+                            cpu.set_reg(Reg::R0, new_fd);
+                        }
+                    }
                 }
             }
             BionicFuncId::SocketSend | BionicFuncId::SocketSendto => {
-                // send(sockfd, buf, len, flags) -> bytes_sent or -1
+                // send(sockfd, buf, len, flags) / sendto(sockfd, buf, len, flags, dest_addr, addrlen)
                 let fd = cpu.reg(Reg::R0);
-                let len = cpu.reg(Reg::R2);
-                if self.socket_fds.contains_key(&fd) {
-                    cpu.set_reg(Reg::R0, len); // pretend all bytes sent
+                let buf_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let len = cpu.reg(Reg::R2) as usize;
+                let dest = if func_id == BionicFuncId::SocketSendto {
+                    let dest_ptr = GuestAddr::new(mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(0));
+                    let dest_len = mem.read_u32(GuestAddr::new(cpu.sp()).add(4)).unwrap_or(0);
+                    read_guest_sockaddr(mem, dest_ptr, dest_len)?
                 } else {
-                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                    None
+                };
+                let mut payload = vec![0u8; len];
+                if len > 0 && buf_ptr.as_u32() != 0 {
+                    mem.read_bytes(buf_ptr, &mut payload)?;
                 }
+                let sent = self.socket_send_bytes(fd, &payload, dest, mem);
+                cpu.set_reg(Reg::R0, sent as u32);
             }
             BionicFuncId::SocketRecv | BionicFuncId::SocketRecvfrom => {
-                // recv(sockfd, buf, len, flags) -> bytes_received or -1
-                // Stub: return 0 bytes (EOF / no data)
+                // recv(sockfd, buf, len, flags) / recvfrom(..., src_addr, addrlen_ptr)
                 let fd = cpu.reg(Reg::R0);
-                if self.socket_fds.contains_key(&fd) {
-                    cpu.set_reg(Reg::R0, 0); // 0 = EOF / no data available
+                let buf_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let len = cpu.reg(Reg::R2) as usize;
+                let (src_addr_ptr, src_len_ptr) = if func_id == BionicFuncId::SocketRecvfrom {
+                    (
+                        GuestAddr::new(mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(0)),
+                        GuestAddr::new(mem.read_u32(GuestAddr::new(cpu.sp()).add(4)).unwrap_or(0)),
+                    )
                 } else {
-                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                    (GuestAddr::new(0), GuestAddr::new(0))
+                };
+                let (ret, data, peer_opt) = self.socket_recv_bytes(fd, len, mem)?;
+                if ret > 0 && !data.is_empty() && buf_ptr.as_u32() != 0 {
+                    mem.write_bytes(buf_ptr, &data)?;
                 }
+                if ret >= 0 && src_addr_ptr.as_u32() != 0
+                    && let Some(peer) = peer_opt
+                {
+                    write_guest_sockaddr(mem, src_addr_ptr, src_len_ptr, peer)?;
+                }
+                cpu.set_reg(Reg::R0, ret as u32);
             }
             BionicFuncId::SocketShutdown => {
                 // shutdown(sockfd, how) -> 0 or -1
-                let fd = cpu.reg(Reg::R0);
+                let fd = self.resolve_fd(cpu.reg(Reg::R0));
+                let how = cpu.reg(Reg::R1);
+                let shutdown_how = match how {
+                    0 => Some(std::net::Shutdown::Read),
+                    1 => Some(std::net::Shutdown::Write),
+                    _ => Some(std::net::Shutdown::Both),
+                };
+                if let Some(s) = self.host_sockets.get_mut(&fd) {
+                    if let HostSocketBacking::TcpStream(ref stream) = s.backing
+                        && let Some(sh) = shutdown_how
+                    {
+                        let _ = stream.shutdown(sh);
+                    }
+                    s.connected = false;
+                }
                 if let Some(entry) = self.socket_fds.get_mut(&fd) {
                     entry.2 = false;
                     cpu.set_reg(Reg::R0, 0);
                 } else {
+                    self.write_errno(mem, 9);
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
                 }
             }
             BionicFuncId::SocketClose => {
                 // close(fd) -> 0 or -1
                 let fd = cpu.reg(Reg::R0);
-                if self.socket_fds.remove(&fd).is_some()
-                    || self.epoll_fds.remove(&fd).is_some()
-                    || self.pipe_fds.remove(&fd).is_some()
-                    || self.eventfd_table.remove(&fd).is_some() || self.timerfd_table.remove(&fd).is_some() || self.inotify_instances.remove(&fd).is_some() || self.signalfd_table.remove(&fd).is_some()
-                    || self.vfs.close(fd).is_ok()
-                {
+                if self.close_guest_fd(fd) {
                     cpu.set_reg(Reg::R0, 0);
                 } else {
+                    self.write_errno(mem, 9);
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF); // EBADF
                 }
             }
             BionicFuncId::SocketGetSockname | BionicFuncId::SocketGetPeername => {
-                // getsockname(sockfd, addr, addrlen) -> 0 or -1
-                // Writes minimal sockaddr_in (AF_INET=2, port=0, addr=127.0.0.1)
-                let fd = cpu.reg(Reg::R0);
+                // getsockname / getpeername(sockfd, addr, addrlen) -> 0 or -1
+                let fd = self.resolve_fd(cpu.reg(Reg::R0));
                 let addr_ptr = GuestAddr::new(cpu.reg(Reg::R1));
                 let addrlen_ptr = GuestAddr::new(cpu.reg(Reg::R2));
-                if self.socket_fds.contains_key(&fd) && addr_ptr.as_u32() != 0 {
-                    mem.write_u16(addr_ptr, 2)?; // AF_INET = 2
-                    mem.write_u16(addr_ptr.add(2), 0)?; // port = 0
-                    mem.write_u32(addr_ptr.add(4), 0x0100_007F)?; // 127.0.0.1 in network byte order
-                    if addrlen_ptr.as_u32() != 0 {
-                        mem.write_u32(addrlen_ptr, 16)?; // sizeof(sockaddr_in)
+                if (self.host_sockets.contains_key(&fd) || self.socket_fds.contains_key(&fd)) && addr_ptr.as_u32() != 0 {
+                    let real_addr = self.host_sockets.get(&fd).and_then(|s| {
+                        if func_id == BionicFuncId::SocketGetSockname {
+                            s.local_addr()
+                        } else {
+                            s.peer_addr()
+                        }
+                    });
+                    if let Some(sa) = real_addr {
+                        write_guest_sockaddr(mem, addr_ptr, addrlen_ptr, sa)?;
+                    } else {
+                        mem.write_u16(addr_ptr, AF_INET as u16)?;
+                        mem.write_u16(addr_ptr.add(2), 0)?;
+                        mem.write_u32(addr_ptr.add(4), 0x0100_007F)?; // 127.0.0.1
+                        if addrlen_ptr.as_u32() != 0 {
+                            mem.write_u32(addrlen_ptr, 16)?;
+                        }
                     }
                     cpu.set_reg(Reg::R0, 0);
                 } else {
+                    self.write_errno(mem, 9);
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
                 }
             }
             BionicFuncId::SocketSetsockopt => {
                 // setsockopt(sockfd, level, optname, optval, optlen) -> 0 or -1
-                let fd = cpu.reg(Reg::R0);
-                if self.socket_fds.contains_key(&fd) {
+                let fd = self.resolve_fd(cpu.reg(Reg::R0));
+                let level = cpu.reg(Reg::R1);
+                let optname = cpu.reg(Reg::R2);
+                let optval_ptr = GuestAddr::new(cpu.reg(Reg::R3));
+                let optlen = mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(0);
+                if let Some(sock) = self.host_sockets.get_mut(&fd) {
+                    // Linux ARM32 SOL_SOCKET = 1, SO_RCVTIMEO = 20, SO_SNDTIMEO = 21
+                    if level == 1 && (optname == 20 || optname == 21) && optval_ptr.as_u32() != 0 && optlen >= 8 {
+                        let sec = mem.read_u32(optval_ptr)? as u64;
+                        let usec = mem.read_u32(optval_ptr.add(4))? as u64;
+                        let ms = sec.saturating_mul(1000).saturating_add(usec / 1000);
+                        let dur = (ms > 0).then(|| Duration::from_millis(ms));
+                        if optname == 20 {
+                            sock.rcv_timeout_ms = dur.map(|_| ms);
+                            if let HostSocketBacking::TcpStream(ref st) = sock.backing {
+                                let _ = st.set_read_timeout(dur);
+                            } else if let HostSocketBacking::UdpSocket(ref u) = sock.backing {
+                                let _ = u.set_read_timeout(dur);
+                            }
+                        } else {
+                            sock.snd_timeout_ms = dur.map(|_| ms);
+                            if let HostSocketBacking::TcpStream(ref st) = sock.backing {
+                                let _ = st.set_write_timeout(dur);
+                            } else if let HostSocketBacking::UdpSocket(ref u) = sock.backing {
+                                let _ = u.set_write_timeout(dur);
+                            }
+                        }
+                    } else if level == 6 && optname == 1 && optval_ptr.as_u32() != 0 && optlen >= 4 {
+                        // IPPROTO_TCP (6) + TCP_NODELAY (1)
+                        let nodelay = mem.read_u32(optval_ptr)? != 0;
+                        if let HostSocketBacking::TcpStream(ref st) = sock.backing {
+                            let _ = st.set_nodelay(nodelay);
+                        }
+                    }
+                    cpu.set_reg(Reg::R0, 0);
+                } else if self.socket_fds.contains_key(&fd) {
                     cpu.set_reg(Reg::R0, 0);
                 } else {
+                    self.write_errno(mem, 9);
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
                 }
             }
             BionicFuncId::SocketGetsockopt => {
                 // getsockopt(sockfd, level, optname, optval, optlen) -> 0 or -1
-                let fd = cpu.reg(Reg::R0);
-                if self.socket_fds.contains_key(&fd) {
-                    let optval_ptr = GuestAddr::new(cpu.reg(Reg::R3));
-                    let optlen_ptr = GuestAddr::new(cpu.reg(Reg::R3).wrapping_add(4));
+                let fd = self.resolve_fd(cpu.reg(Reg::R0));
+                let level = cpu.reg(Reg::R1);
+                let optname = cpu.reg(Reg::R2);
+                let optval_ptr = GuestAddr::new(cpu.reg(Reg::R3));
+                let optlen_ptr = GuestAddr::new(mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(0));
+                if let Some(sock) = self.host_sockets.get_mut(&fd) {
+                    let val = if level == 1 && optname == 4 {
+                        // SO_ERROR (4)
+                        std::mem::take(&mut sock.so_error)
+                    } else if level == 1 && optname == 3 {
+                        // SO_TYPE (3)
+                        sock.sock_type as u32
+                    } else {
+                        0
+                    };
+                    if optval_ptr.as_u32() != 0 {
+                        mem.write_u32(optval_ptr, val)?;
+                    }
+                    if optlen_ptr.as_u32() != 0 {
+                        mem.write_u32(optlen_ptr, 4)?;
+                    }
+                    cpu.set_reg(Reg::R0, 0);
+                } else if self.socket_fds.contains_key(&fd) {
                     if optval_ptr.as_u32() != 0 {
                         mem.write_u32(optval_ptr, 0)?;
                     }
@@ -11861,6 +13151,7 @@ impl BionicBridge {
                     }
                     cpu.set_reg(Reg::R0, 0);
                 } else {
+                    self.write_errno(mem, 9);
                     cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
                 }
             }
@@ -11922,9 +13213,9 @@ impl BionicBridge {
             BionicFuncId::Pipe => {
                 // pipe(int pipefd[2]) -> 0; stores read_fd and write_fd at pipefd[0] and pipefd[1]
                 let arr_ptr = GuestAddr::new(cpu.reg(Reg::R0));
-                let read_fd  = self.next_pipe_fd;
-                let write_fd = self.next_pipe_fd + 1;
-                self.next_pipe_fd += 2;
+                let read_fd = self.alloc_guest_fd();
+                self.pipe_fds.insert(read_fd, (0, Vec::new()));
+                let write_fd = self.alloc_guest_fd();
                 self.pipe_fds.insert(read_fd, (write_fd, Vec::new()));
                 if arr_ptr.as_u32() != 0 {
                     mem.write_u32(arr_ptr, read_fd)?;
@@ -11935,10 +13226,17 @@ impl BionicBridge {
 
             BionicFuncId::Read => {
                 // read(fd, buf, count) -> bytes read
-                let fd      = cpu.reg(Reg::R0);
+                let raw_fd = cpu.reg(Reg::R0);
+                let fd = self.resolve_fd(raw_fd);
                 let buf_ptr = GuestAddr::new(cpu.reg(Reg::R1));
-                let count   = cpu.reg(Reg::R2) as usize;
-                if let Some((_write_fd, buf)) = self.pipe_fds.get_mut(&fd) {
+                let count = cpu.reg(Reg::R2) as usize;
+                if self.host_sockets.contains_key(&fd) || self.socket_fds.contains_key(&fd) {
+                    let (ret, data, _) = self.socket_recv_bytes(fd, count, mem)?;
+                    if ret > 0 && !data.is_empty() && buf_ptr.as_u32() != 0 {
+                        mem.write_bytes(buf_ptr, &data)?;
+                    }
+                    cpu.set_reg(Reg::R0, ret as u32);
+                } else if let Some((_write_fd, buf)) = self.pipe_fds.get_mut(&fd) {
                     let n = count.min(buf.len());
                     let data: Vec<u8> = buf.drain(..n).collect();
                     for (i, b) in data.iter().enumerate() {
@@ -12035,42 +13333,58 @@ impl BionicBridge {
 
             BionicFuncId::Write => {
                 // write(fd, buf, count) -> bytes written
-                let fd      = cpu.reg(Reg::R0);
+                let raw_fd = cpu.reg(Reg::R0);
+                let fd = self.resolve_fd(raw_fd);
                 let buf_ptr = GuestAddr::new(cpu.reg(Reg::R1));
-                let count   = cpu.reg(Reg::R2) as usize;
-                let read_fd_opt = self.pipe_fds.iter()
-                    .find(|(_, (w, _))| *w == fd)
-                    .map(|(r, _)| *r);
-                if let Some(read_fd) = read_fd_opt {
-                    let mut data = Vec::with_capacity(count);
-                    for i in 0..count {
-                        data.push(mem.read_u8(buf_ptr.add(i as u32))?);
+                let count = cpu.reg(Reg::R2) as usize;
+                if self.host_sockets.contains_key(&fd) || self.socket_fds.contains_key(&fd) {
+                    let mut payload = vec![0u8; count];
+                    if count > 0 && buf_ptr.as_u32() != 0 {
+                        mem.read_bytes(buf_ptr, &mut payload)?;
                     }
-                    if let Some((_, buf)) = self.pipe_fds.get_mut(&read_fd) {
-                        buf.extend_from_slice(&data);
-                    }
-                    cpu.set_reg(Reg::R0, count as u32);
-                } else if let Some((counter, _flags)) = self.eventfd_table.get_mut(&fd) {
-                    if count >= 8 {
-                        let low = mem.read_u32(buf_ptr)? as u64;
-                        let high = mem.read_u32(buf_ptr.add(4))? as u64;
-                        let val = (high << 32) | low;
-                        *counter = (*counter).saturating_add(val);
-                        cpu.set_reg(Reg::R0, 8);
-                    } else {
-                        cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
-                    }
-                } else if fd == 1 || fd == 2 {
-                    // stdout / stderr: consumed
-                    cpu.set_reg(Reg::R0, count as u32);
+                    let sent = self.socket_send_bytes(fd, &payload, None, mem);
+                    cpu.set_reg(Reg::R0, sent as u32);
                 } else {
-                    let mut data = Vec::with_capacity(count);
-                    for i in 0..count {
-                        data.push(mem.read_u8(buf_ptr.add(i as u32))?);
-                    }
-                    match self.vfs.write(fd, &data) {
-                        Ok(n) => cpu.set_reg(Reg::R0, n as u32),
-                        Err(_) => cpu.set_reg(Reg::R0, count as u32),
+                    let read_fd_opt = self.pipe_fds.iter()
+                        .find(|(_, (w, _))| *w == fd)
+                        .map(|(r, _)| *r);
+                    if let Some(read_fd) = read_fd_opt {
+                        let mut data = Vec::with_capacity(count);
+                        for i in 0..count {
+                            data.push(mem.read_u8(buf_ptr.add(i as u32))?);
+                        }
+                        if let Some((_, buf)) = self.pipe_fds.get_mut(&read_fd) {
+                            buf.extend_from_slice(&data);
+                        }
+                        cpu.set_reg(Reg::R0, count as u32);
+                    } else if let Some((counter, _flags)) = self.eventfd_table.get_mut(&fd) {
+                        if count >= 8 {
+                            let low = mem.read_u32(buf_ptr)? as u64;
+                            let high = mem.read_u32(buf_ptr.add(4))? as u64;
+                            let val = (high << 32) | low;
+                            *counter = (*counter).saturating_add(val);
+                            cpu.set_reg(Reg::R0, 8);
+                        } else {
+                            cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                        }
+                    } else if fd == 1 || fd == 2 {
+                        let read_len = count.min(4096);
+                        if read_len > 0 && buf_ptr.as_u32() != 0 {
+                            let mut buf = vec![0u8; read_len];
+                            if mem.read_bytes(buf_ptr, &mut buf).is_ok() {
+                                Self::log_guest_stdio(fd == 2, &String::from_utf8_lossy(&buf));
+                            }
+                        }
+                        cpu.set_reg(Reg::R0, count as u32);
+                    } else {
+                        let mut data = Vec::with_capacity(count);
+                        for i in 0..count {
+                            data.push(mem.read_u8(buf_ptr.add(i as u32))?);
+                        }
+                        match self.vfs.write(fd, &data) {
+                            Ok(n) => cpu.set_reg(Reg::R0, n as u32),
+                            Err(_) => cpu.set_reg(Reg::R0, count as u32),
+                        }
                     }
                 }
             }
@@ -12087,6 +13401,9 @@ impl BionicBridge {
                 let alignment = cpu.reg(Reg::R0);
                 let size      = cpu.reg(Reg::R1);
                 let ptr = self.alloc_guest_memory(size, alignment, mem);
+                if ptr.as_u32() == 0 {
+                    self.write_errno(mem, 12);
+                }
                 cpu.set_reg(Reg::R0, ptr.as_u32());
             }
 
@@ -12096,10 +13413,14 @@ impl BionicBridge {
                 let alignment  = cpu.reg(Reg::R1);
                 let size       = cpu.reg(Reg::R2);
                 let ptr = self.alloc_guest_memory(size, alignment, mem);
-                if memptr_ptr.as_u32() != 0 {
-                    mem.write_u32(memptr_ptr, ptr.as_u32())?;
+                if ptr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, 12); // ENOMEM
+                } else {
+                    if memptr_ptr.as_u32() != 0 {
+                        mem.write_u32(memptr_ptr, ptr.as_u32())?;
+                    }
+                    cpu.set_reg(Reg::R0, 0);
                 }
-                cpu.set_reg(Reg::R0, 0);
             }
 
             // ── Stage 59: pthread_barrier_* ───────────────────────────────
@@ -12151,61 +13472,43 @@ impl BionicBridge {
             BionicFuncId::Dup => {
                 // dup(oldfd) -> newfd (clone of oldfd)
                 let old_fd = cpu.reg(Reg::R0);
-                // Check socket table
-                let is_socket = self.socket_fds.contains_key(&old_fd);
-                // Check pipe table (read or write side)
-                let is_pipe_read = self.pipe_fds.contains_key(&old_fd);
-                let is_pipe_write = self.pipe_fds.values().any(|(w, _)| *w == old_fd);
-                if is_socket {
-                    let info = self.socket_fds[&old_fd];
-                    let new_fd = self.next_socket_fd;
-                    self.next_socket_fd += 1;
-                    self.socket_fds.insert(new_fd, info);
-                    cpu.set_reg(Reg::R0, new_fd);
-                } else if is_pipe_read {
-                    // Duplicate read end: share the same buffer via new read FD
-                    let new_read = self.next_pipe_fd;
-                    let _new_write = self.next_pipe_fd + 1;
-                    self.next_pipe_fd += 2;
-                    let (_w, buf) = &self.pipe_fds[&old_fd];
-                    let buf_clone = buf.clone();
-                    let write_fd = *_w;
-                    self.pipe_fds.insert(new_read, (write_fd, buf_clone));
-                    cpu.set_reg(Reg::R0, new_read);
-                } else if is_pipe_write {
-                    // Duplicate write end: just alias (stub: return a new fd, same pipe semantics)
-                    cpu.set_reg(Reg::R0, self.next_socket_fd);
-                    self.next_socket_fd += 1;
-                } else {
-                    // Unknown fd: return new sequential fd (stub passthrough)
-                    let new_fd = self.next_socket_fd;
-                    self.next_socket_fd += 1;
-                    cpu.set_reg(Reg::R0, new_fd);
-                }
+                let new_fd = self.duplicate_guest_fd(old_fd, None);
+                cpu.set_reg(Reg::R0, new_fd);
             }
 
             BionicFuncId::Dup2 => {
                 // dup2(oldfd, newfd) -> newfd
-                // Stub: close newfd if open (no-op for us), then alias it to oldfd.
-                let _old_fd = cpu.reg(Reg::R0);
-                let new_fd  = cpu.reg(Reg::R1);
-                cpu.set_reg(Reg::R0, new_fd);
+                let old_fd = cpu.reg(Reg::R0);
+                let new_fd = cpu.reg(Reg::R1);
+                let res_fd = self.duplicate_guest_fd(old_fd, Some(new_fd));
+                cpu.set_reg(Reg::R0, res_fd);
             }
 
             // ── Stage 60: fcntl ───────────────────────────────────────────
             BionicFuncId::Fcntl => {
-                // fcntl(fd, cmd, ...) stub
-                // F_GETFL = 3 -> return O_RDWR (2)
-                // F_SETFL = 4 -> return 0
-                // F_GETFD = 1 -> return 0 (no FD_CLOEXEC)
-                // F_SETFD = 2 -> return 0
-                // All others  -> return 0
+                // fcntl(fd, cmd, arg)
+                let fd = self.resolve_fd(cpu.reg(Reg::R0));
                 let cmd = cpu.reg(Reg::R1);
+                let arg = cpu.reg(Reg::R2);
                 let ret = match cmd {
-                    1 => 0,   // F_GETFD
-                    2 => 0,   // F_SETFD
-                    3 => 2,   // F_GETFL -> O_RDWR
-                    4 => 0,   // F_SETFL
+                    1 | 2 => 0, // F_GETFD / F_SETFD
+                    3 => {
+                        // F_GETFL -> preserve O_NONBLOCK when active
+                        let nonblock = self
+                            .host_sockets
+                            .get(&fd)
+                            .is_some_and(|s| s.nonblocking);
+                        if nonblock { 2 | (SOCK_NONBLOCK as u32) } else { 2 }
+                    }
+                    4 => {
+                        // F_SETFL -> apply O_NONBLOCK to real host socket
+                        let want_nonblocking = (arg & (SOCK_NONBLOCK as u32)) != 0;
+                        if let Some(s) = self.host_sockets.get_mut(&fd) {
+                            s.nonblocking = want_nonblocking;
+                            s.apply_nonblocking();
+                        }
+                        0
+                    }
                     _ => 0,
                 };
                 cpu.set_reg(Reg::R0, ret);
@@ -12213,13 +13516,32 @@ impl BionicBridge {
 
             // ── Stage 60: select / poll ────────────────────────────────────
             BionicFuncId::Select => {
-                // select(nfds, readfds, writefds, exceptfds, timeout) -> 0 (nothing ready)
-                cpu.set_reg(Reg::R0, 0);
+                let nfds = cpu.reg(Reg::R0);
+                let readfds = GuestAddr::new(cpu.reg(Reg::R1));
+                let writefds = GuestAddr::new(cpu.reg(Reg::R2));
+                let exceptfds = GuestAddr::new(cpu.reg(Reg::R3));
+                let tmo_ptr = if nfds > 0 {
+                    mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(0)
+                } else {
+                    0
+                };
+                let timeout_ms = if tmo_ptr != 0 {
+                    let sec = mem.read_u32(GuestAddr::new(tmo_ptr)).unwrap_or(0) as u64;
+                    let usec = mem.read_u32(GuestAddr::new(tmo_ptr + 4)).unwrap_or(0) as u64;
+                    (sec.saturating_mul(1000)).saturating_add(usec / 1000).min(5000) as i32
+                } else {
+                    0
+                };
+                let count = self.run_select_poll(nfds, readfds, writefds, exceptfds, timeout_ms, mem)?;
+                cpu.set_reg(Reg::R0, count);
             }
 
             BionicFuncId::Poll => {
-                // poll(fds, nfds, timeout) -> 0 (timeout, nothing ready)
-                cpu.set_reg(Reg::R0, 0);
+                let fds_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                let nfds = cpu.reg(Reg::R1);
+                let timeout_ms = cpu.reg(Reg::R2) as i32;
+                let count = self.run_poll_fds(fds_ptr, nfds, timeout_ms, mem)?;
+                cpu.set_reg(Reg::R0, count);
             }
 
             // ── Stage 60: name/address resolution ─────────────────────────
@@ -12232,81 +13554,251 @@ impl BionicBridge {
                 if res_ptr.as_u32() == 0 {
                     cpu.set_reg(Reg::R0, 3); // EAI_BADFLAGS
                 } else if node_ptr.as_u32() == 0 && serv_ptr.as_u32() == 0 {
-                    cpu.set_reg(Reg::R0, 11); // EAI_AGAIN (both node and serv NULL)
+                    cpu.set_reg(Reg::R0, 11); // EAI_AGAIN
                 } else {
-                    let node = if node_ptr.as_u32() != 0 {
-                        Self::read_c_string(mem, node_ptr).unwrap_or_default()
+                    let node_str = if node_ptr.as_u32() != 0 {
+                        Some(Self::read_c_string(mem, node_ptr)?)
                     } else {
-                        "127.0.0.1".to_string()
+                        None
                     };
-                    let serv = if serv_ptr.as_u32() != 0 {
-                        Self::read_c_string(mem, serv_ptr).unwrap_or_default()
+                    let serv_str = if serv_ptr.as_u32() != 0 {
+                        Some(Self::read_c_string(mem, serv_ptr)?)
                     } else {
-                        "80".to_string()
+                        None
                     };
-
-                    let port: u16 = serv.parse().unwrap_or(80);
-                    let mut ip_bytes = [127u8, 0, 0, 1];
-                    if let Ok(addr) = node.parse::<std::net::Ipv4Addr>() {
-                        ip_bytes = addr.octets();
-                    }
-
+                    let ai_flags = if hints_ptr.as_u32() != 0 {
+                        mem.read_u32(hints_ptr).unwrap_or(0) as i32
+                    } else {
+                        0
+                    };
+                    let hints_family = if hints_ptr.as_u32() != 0 {
+                        mem.read_u32(hints_ptr.add(4)).unwrap_or(0) as i32
+                    } else {
+                        0
+                    };
                     let socktype = if hints_ptr.as_u32() != 0 {
-                        mem.read_u32(hints_ptr.add(8)).unwrap_or(1) // SOCK_STREAM = 1
+                        let st = mem.read_u32(hints_ptr.add(8)).unwrap_or(0);
+                        if st == 0 { SOCK_STREAM as u32 } else { st }
                     } else {
-                        1
+                        SOCK_STREAM as u32
+                    };
+                    let protocol = if hints_ptr.as_u32() != 0 {
+                        let p = mem.read_u32(hints_ptr.add(12)).unwrap_or(0);
+                        if p == 0 {
+                            if socktype == SOCK_DGRAM as u32 { 17 } else { 6 }
+                        } else {
+                            p
+                        }
+                    } else if socktype == SOCK_DGRAM as u32 {
+                        17
+                    } else {
+                        6
                     };
 
-                    let alloc_addr = self.heap_alloc(48);
-                    if alloc_addr.as_u32() != 0 {
-                        let ai_addr = alloc_addr.add(32);
-                        // struct addrinfo (32 bytes)
-                        mem.write_u32(alloc_addr, 0)?; // ai_flags
-                        mem.write_u32(alloc_addr.add(4), 2)?; // ai_family = AF_INET (2)
-                        mem.write_u32(alloc_addr.add(8), socktype)?; // ai_socktype
-                        mem.write_u32(alloc_addr.add(12), 6)?; // ai_protocol = IPPROTO_TCP (6)
-                        mem.write_u32(alloc_addr.add(16), 16)?; // ai_addrlen = 16
-                        mem.write_u32(alloc_addr.add(20), ai_addr.as_u32())?; // ai_addr
-                        mem.write_u32(alloc_addr.add(24), 0)?; // ai_canonname
-                        mem.write_u32(alloc_addr.add(28), 0)?; // ai_next
+                    match resolve_addrinfo_targets(node_str.as_deref(), serv_str.as_deref(), hints_family, ai_flags) {
+                        Ok(addrs) => {
+                            let mut head = 0u32;
+                            let mut tail = 0u32;
+                            for sa in addrs.into_iter().take(8) {
+                                let (fam, slen, total) = match sa {
+                                    SocketAddr::V4(_) => (AF_INET as u32, 16u32, 48u32),
+                                    SocketAddr::V6(_) => (AF_INET6 as u32, 28u32, 64u32),
+                                };
+                                let node_addr = self.alloc_guest_memory(total, 4, mem);
+                                if node_addr.as_u32() == 0 {
+                                    break;
+                                }
+                                let sa_addr = node_addr.add(32);
+                                mem.write_u32(node_addr, 0)?; // ai_flags
+                                mem.write_u32(node_addr.add(4), fam)?;
+                                mem.write_u32(node_addr.add(8), socktype)?;
+                                mem.write_u32(node_addr.add(12), protocol)?;
+                                mem.write_u32(node_addr.add(16), slen)?;
+                                mem.write_u32(node_addr.add(20), sa_addr.as_u32())?;
+                                mem.write_u32(node_addr.add(24), 0)?; // ai_canonname
+                                mem.write_u32(node_addr.add(28), 0)?; // ai_next
 
-                        // struct sockaddr_in (16 bytes) at ai_addr
-                        mem.write_u16(ai_addr, 2)?; // sin_family = AF_INET (2)
-                        mem.write_u16(ai_addr.add(2), port.to_be())?; // sin_port (network byte order)
-                        mem.write_bytes(ai_addr.add(4), &ip_bytes)?; // sin_addr
-                        mem.write_bytes(ai_addr.add(8), &[0u8; 8])?; // sin_zero
+                                match sa {
+                                    SocketAddr::V4(v4) => {
+                                        mem.write_u16(sa_addr, AF_INET as u16)?;
+                                        mem.write_u16(sa_addr.add(2), v4.port().to_be())?;
+                                        mem.write_bytes(sa_addr.add(4), &v4.ip().octets())?;
+                                        mem.write_bytes(sa_addr.add(8), &[0u8; 8])?;
+                                    }
+                                    SocketAddr::V6(v6) => {
+                                        mem.write_u16(sa_addr, AF_INET6 as u16)?;
+                                        mem.write_u16(sa_addr.add(2), v6.port().to_be())?;
+                                        mem.write_u32(sa_addr.add(4), v6.flowinfo().to_be())?;
+                                        mem.write_bytes(sa_addr.add(8), &v6.ip().octets())?;
+                                        mem.write_u32(sa_addr.add(24), v6.scope_id())?;
+                                    }
+                                }
 
-                        mem.write_u32(res_ptr, alloc_addr.as_u32())?;
-                        cpu.set_reg(Reg::R0, 0); // Success!
-                    } else {
-                        cpu.set_reg(Reg::R0, 6); // EAI_MEMORY
+                                if head == 0 {
+                                    head = node_addr.as_u32();
+                                    tail = node_addr.as_u32();
+                                } else {
+                                    mem.write_u32(GuestAddr::new(tail).add(28), node_addr.as_u32())?;
+                                    tail = node_addr.as_u32();
+                                }
+                            }
+                            if head != 0 {
+                                mem.write_u32(res_ptr, head)?;
+                                cpu.set_reg(Reg::R0, 0);
+                            } else {
+                                cpu.set_reg(Reg::R0, 6); // EAI_MEMORY
+                            }
+                        }
+                        Err(eai) => {
+                            mem.write_u32(res_ptr, 0)?;
+                            cpu.set_reg(Reg::R0, eai);
+                        }
                     }
                 }
             }
 
             BionicFuncId::Freeaddrinfo => {
-                // freeaddrinfo(res) -> void (no-op stub)
+                let mut cur = cpu.reg(Reg::R0);
+                for _ in 0..64 {
+                    if cur == 0 {
+                        break;
+                    }
+                    let next = mem.read_u32(GuestAddr::new(cur).add(28)).unwrap_or(0);
+                    self.free_guest_memory(cur);
+                    cur = next;
+                }
                 cpu.set_reg(Reg::R0, 0);
             }
 
             BionicFuncId::Getnameinfo => {
-                // getnameinfo(sa, salen, host, hostlen, serv, servlen, flags) -> EAI_AGAIN
-                cpu.set_reg(Reg::R0, 11); // EAI_AGAIN
+                // getnameinfo(sa, salen, host, hostlen, serv, servlen, flags)
+                let sa_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                let salen = cpu.reg(Reg::R1);
+                let host_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                let hostlen = cpu.reg(Reg::R3);
+                let serv_ptr = GuestAddr::new(mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(0));
+                let servlen = mem.read_u32(GuestAddr::new(cpu.sp()).add(4)).unwrap_or(0);
+
+                match read_guest_sockaddr(mem, sa_ptr, salen)? {
+                    Some(sa) => {
+                        let ip_str = sa.ip().to_string();
+                        if host_ptr.as_u32() != 0 && hostlen > 0 {
+                            let bytes = ip_str.as_bytes();
+                            let n = bytes.len().min((hostlen as usize).saturating_sub(1));
+                            mem.write_bytes(host_ptr, &bytes[..n])?;
+                            mem.write_u8(host_ptr.add(n as u32), 0)?;
+                        }
+                        let port_str = sa.port().to_string();
+                        if serv_ptr.as_u32() != 0 && servlen > 0 {
+                            let bytes = port_str.as_bytes();
+                            let n = bytes.len().min((servlen as usize).saturating_sub(1));
+                            mem.write_bytes(serv_ptr, &bytes[..n])?;
+                            mem.write_u8(serv_ptr.add(n as u32), 0)?;
+                        }
+                        cpu.set_reg(Reg::R0, 0);
+                    }
+                    None => cpu.set_reg(Reg::R0, 11), // EAI_AGAIN
+                }
             }
 
             BionicFuncId::Gethostbyname => {
-                // gethostbyname(name) -> NULL (not found)
-                cpu.set_reg(Reg::R0, 0);
+                let name_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                if name_ptr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let host = Self::read_c_string(mem, name_ptr)?;
+                    let ipv4 = if let Ok(v4) = host.parse::<Ipv4Addr>() {
+                        Some(v4.octets())
+                    } else if host.eq_ignore_ascii_case("localhost") {
+                        Some([127, 0, 0, 1])
+                    } else {
+                        (host.as_str(), 0u16)
+                            .to_socket_addrs()
+                            .ok()
+                            .and_then(|mut it| {
+                                it.find_map(|sa| match sa.ip() {
+                                    IpAddr::V4(v4) => Some(v4.octets()),
+                                    _ => None,
+                                })
+                            })
+                    };
+                    if let Some(octets) = ipv4 {
+                        let ptr = self.write_guest_hostent(mem, &host, octets)?;
+                        cpu.set_reg(Reg::R0, ptr);
+                    } else {
+                        cpu.set_reg(Reg::R0, 0);
+                    }
+                }
             }
 
             BionicFuncId::GethostbynameR => {
-                // gethostbyname_r(name, ret, buf, buflen, result, h_errnop) -> ENOENT (2)
-                // Write NULL into *result
-                let result_ptr = GuestAddr::new(cpu.reg(Reg::R3));
-                if result_ptr.as_u32() != 0 {
-                    mem.write_u32(result_ptr, 0)?;
+                // gethostbyname_r(name, ret, buf, buflen, result, h_errnop)
+                let name_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                let ret_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let buf_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                let buflen = cpu.reg(Reg::R3) as usize;
+                let sp = GuestAddr::new(cpu.sp());
+                let result_ptr = GuestAddr::new(mem.read_u32(sp).unwrap_or(0));
+                let h_errnop = GuestAddr::new(mem.read_u32(sp.add(4)).unwrap_or(0));
+
+                let mut resolved_ip = None;
+                let mut host_str = String::new();
+                if name_ptr.as_u32() != 0 {
+                    host_str = Self::read_c_string(mem, name_ptr)?;
+                    resolved_ip = if let Ok(v4) = host_str.parse::<Ipv4Addr>() {
+                        Some(v4.octets())
+                    } else if host_str.eq_ignore_ascii_case("localhost") {
+                        Some([127, 0, 0, 1])
+                    } else {
+                        (host_str.as_str(), 0u16)
+                            .to_socket_addrs()
+                            .ok()
+                            .and_then(|mut it| {
+                                it.find_map(|sa| match sa.ip() {
+                                    IpAddr::V4(v4) => Some(v4.octets()),
+                                    _ => None,
+                                })
+                            })
+                    };
                 }
-                cpu.set_reg(Reg::R0, 2); // ENOENT
+
+                if let Some(ip) = resolved_ip
+                    && ret_ptr.as_u32() != 0
+                    && buf_ptr.as_u32() != 0
+                    && buflen >= 16 + host_str.len() + 1
+                {
+                    let list_ptr = buf_ptr;
+                    let aliases_ptr = buf_ptr.add(8);
+                    let ip_ptr = buf_ptr.add(12);
+                    let name_out = buf_ptr.add(16);
+                    mem.write_u32(list_ptr, ip_ptr.as_u32())?;
+                    mem.write_u32(list_ptr.add(4), 0)?;
+                    mem.write_u32(aliases_ptr, 0)?;
+                    mem.write_bytes(ip_ptr, &ip)?;
+                    mem.write_bytes(name_out, host_str.as_bytes())?;
+                    mem.write_u8(name_out.add(host_str.len() as u32), 0)?;
+
+                    mem.write_u32(ret_ptr, name_out.as_u32())?;
+                    mem.write_u32(ret_ptr.add(4), aliases_ptr.as_u32())?;
+                    mem.write_u32(ret_ptr.add(8), AF_INET as u32)?;
+                    mem.write_u32(ret_ptr.add(12), 4)?;
+                    mem.write_u32(ret_ptr.add(16), list_ptr.as_u32())?;
+                    if result_ptr.as_u32() != 0 {
+                        mem.write_u32(result_ptr, ret_ptr.as_u32())?;
+                    }
+                    if h_errnop.as_u32() != 0 {
+                        mem.write_u32(h_errnop, 0)?;
+                    }
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    if result_ptr.as_u32() != 0 {
+                        mem.write_u32(result_ptr, 0)?;
+                    }
+                    if h_errnop.as_u32() != 0 {
+                        mem.write_u32(h_errnop, 1)?; // HOST_NOT_FOUND
+                    }
+                    cpu.set_reg(Reg::R0, 2); // ENOENT
+                }
             }
 
             // ── Stage 60: network interface enumeration ────────────────────
@@ -12472,16 +13964,17 @@ impl BionicBridge {
                 let path_ptr = GuestAddr::new(cpu.reg(Reg::R0));
                 if path_ptr.as_u32() != 0 {
                     let path = Self::read_c_string(mem, path_ptr)?;
-                    if self.vfs.get_file(&path).is_some()
-                        || path.starts_with("/proc")
-                        || path.starts_with("/sys")
-                        || path.starts_with("/system")
-                        || path.starts_with("/data")
-                    {
-                        cpu.set_reg(Reg::R0, 0);
+                    let resolved = self.vfs.resolve_path(&path);
+                    let exists = if self.vfs.host_data_path(&resolved).is_some() {
+                        self.vfs.exists(&path)
                     } else {
-                        cpu.set_reg(Reg::R0, u32::MAX);
-                    }
+                        self.vfs.get_file(&path).is_some()
+                            || path.starts_with("/proc")
+                            || path.starts_with("/sys")
+                            || path.starts_with("/system")
+                            || path.starts_with("/data")
+                    };
+                    cpu.set_reg(Reg::R0, if exists { 0 } else { u32::MAX });
                 } else {
                     cpu.set_reg(Reg::R0, u32::MAX);
                 }
@@ -12492,29 +13985,79 @@ impl BionicBridge {
                 let path_ptr = GuestAddr::new(cpu.reg(Reg::R1));
                 if path_ptr.as_u32() != 0 {
                     let path = Self::read_c_string(mem, path_ptr)?;
-                    if self.vfs.get_file(&path).is_some()
-                        || path.starts_with("/proc")
-                        || path.starts_with("/sys")
-                        || path.starts_with("/system")
-                        || path.starts_with("/data")
-                    {
-                        cpu.set_reg(Reg::R0, 0);
+                    let resolved = self.vfs.resolve_path(&path);
+                    let exists = if self.vfs.host_data_path(&resolved).is_some() {
+                        self.vfs.exists(&path)
                     } else {
-                        cpu.set_reg(Reg::R0, u32::MAX);
-                    }
+                        self.vfs.get_file(&path).is_some()
+                            || path.starts_with("/proc")
+                            || path.starts_with("/sys")
+                            || path.starts_with("/system")
+                            || path.starts_with("/data")
+                    };
+                    cpu.set_reg(Reg::R0, if exists { 0 } else { u32::MAX });
                 } else {
                     cpu.set_reg(Reg::R0, u32::MAX);
                 }
             }
 
             BionicFuncId::Mkdir | BionicFuncId::Mkdirat => {
-                // mkdir(path, mode) -> 0 (stub)
-                cpu.set_reg(Reg::R0, 0);
+                // mkdir(path, mode) / mkdirat(dirfd, path, mode) -> 0 or -1
+                let (dirfd, path_ptr) = if func_id == BionicFuncId::Mkdir {
+                    (0, GuestAddr::new(cpu.reg(Reg::R0)))
+                } else {
+                    (cpu.reg(Reg::R0) as i32, GuestAddr::new(cpu.reg(Reg::R1)))
+                };
+                if path_ptr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let mut path = Self::read_c_string(mem, path_ptr)?;
+                    if func_id == BionicFuncId::Mkdirat {
+                        path = self.vfs.resolve_at_path(dirfd, &path);
+                    }
+                    let resolved = self.vfs.resolve_path(&path);
+                    if self.vfs.host_data_path(&resolved).is_some() {
+                        match self.vfs.mkdir_app_dir(&path) {
+                            Ok(()) => cpu.set_reg(Reg::R0, 0),
+                            Err(errno) => {
+                                self.write_errno(mem, (-errno) as u32);
+                                cpu.set_reg(Reg::R0, u32::MAX);
+                            }
+                        }
+                    } else {
+                        // System directories are virtual and need no host entry.
+                        cpu.set_reg(Reg::R0, 0);
+                    }
+                }
             }
 
             BionicFuncId::Unlink | BionicFuncId::Unlinkat => {
-                // unlink(path) -> 0 (stub)
-                cpu.set_reg(Reg::R0, 0);
+                // unlink(path) / unlinkat(dirfd, path, flags) -> 0 or -1
+                let (dirfd, path_ptr) = if func_id == BionicFuncId::Unlink {
+                    (0, GuestAddr::new(cpu.reg(Reg::R0)))
+                } else {
+                    (cpu.reg(Reg::R0) as i32, GuestAddr::new(cpu.reg(Reg::R1)))
+                };
+                if path_ptr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let mut path = Self::read_c_string(mem, path_ptr)?;
+                    if func_id == BionicFuncId::Unlinkat {
+                        path = self.vfs.resolve_at_path(dirfd, &path);
+                    }
+                    let resolved = self.vfs.resolve_path(&path);
+                    if self.vfs.host_data_path(&resolved).is_some() {
+                        match self.vfs.unlink_app_file(&path) {
+                            Ok(()) => cpu.set_reg(Reg::R0, 0),
+                            Err(errno) => {
+                                self.write_errno(mem, (-errno) as u32);
+                                cpu.set_reg(Reg::R0, u32::MAX);
+                            }
+                        }
+                    } else {
+                        cpu.set_reg(Reg::R0, 0);
+                    }
+                }
             }
 
             BionicFuncId::Getcwd => {
@@ -12570,8 +14113,29 @@ impl BionicBridge {
             }
 
             BionicFuncId::Rename | BionicFuncId::Renameat => {
-                // rename(old, new) -> 0 (stub)
-                cpu.set_reg(Reg::R0, 0);
+                let (old, new) = if func_id == BionicFuncId::Rename {
+                    (cpu.reg(Reg::R0), cpu.reg(Reg::R1))
+                } else {
+                    (cpu.reg(Reg::R1), cpu.reg(Reg::R3))
+                };
+                if old == 0 || new == 0 {
+                    // Retain the existing fallback for unsupported calls.
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let mut from = Self::read_c_string(mem, GuestAddr::new(old))?;
+                    let mut to = Self::read_c_string(mem, GuestAddr::new(new))?;
+                    if func_id == BionicFuncId::Renameat {
+                        from = self.vfs.resolve_at_path(cpu.reg(Reg::R0) as i32, &from);
+                        to = self.vfs.resolve_at_path(cpu.reg(Reg::R2) as i32, &to);
+                    }
+                    match self.vfs.rename_app_file(&from, &to) {
+                        Ok(()) => cpu.set_reg(Reg::R0, 0),
+                        Err(errno) => {
+                            self.write_errno(mem, (-errno) as u32);
+                            cpu.set_reg(Reg::R0, u32::MAX);
+                        }
+                    }
+                }
             }
 
             BionicFuncId::Ftruncate | BionicFuncId::Ftruncate64 => {
@@ -12583,8 +14147,16 @@ impl BionicBridge {
                         lock.resize(len, 0);
                     }
                     region.is_initialized = true;
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    match self.vfs.ftruncate(fd, len) {
+                        Ok(()) => cpu.set_reg(Reg::R0, 0),
+                        Err(errno) => {
+                            self.write_errno(mem, (-errno) as u32);
+                            cpu.set_reg(Reg::R0, u32::MAX);
+                        }
+                    }
                 }
-                cpu.set_reg(Reg::R0, 0);
             }
             // ── Stage 62: Extended libm (Single-precision f32) ───────────
             BionicFuncId::Atanf => {
@@ -12954,78 +14526,143 @@ impl BionicBridge {
             }
             // ── Stage 64: String & Printf family ────────────────────────────
 
-            // printf(fmt, ...) → writes formatted string to bridge.logs, returns char count
+            // printf(fmt, ...) / vprintf(fmt, va_list)
             BionicFuncId::Printf | BionicFuncId::Vprintf => {
                 let fmt_ptr = GuestAddr::new(cpu.reg(Reg::R0));
                 let fmt = Self::read_c_string(mem, fmt_ptr).unwrap_or_default();
-                let len = fmt.len() as u32;
+                let formatted = if func_id == BionicFuncId::Printf {
+                    let args = [cpu.reg(Reg::R1), cpu.reg(Reg::R2), cpu.reg(Reg::R3)];
+                    let sp = GuestAddr::new(cpu.reg(Reg::SP));
+                    format_c_string_args(&fmt, &args, sp, mem).unwrap_or(fmt)
+                } else {
+                    let ap = GuestAddr::new(cpu.reg(Reg::R1));
+                    format_c_string_args(&fmt, &[], ap, mem).unwrap_or(fmt)
+                };
+                let len = formatted.len() as u32;
+                Self::log_guest_stdio(false, &formatted);
                 self.logs.push(LogMessage {
                     priority: 3,
                     tag: "stdout".to_string(),
-                    text: fmt,
+                    text: formatted,
                 });
                 cpu.set_reg(Reg::R0, len);
             }
 
-            // fprintf(FILE* stream, fmt, ...) → same as printf but ignores stream
+            // fprintf(FILE* stream, fmt, ...) / vfprintf(FILE* stream, fmt, va_list)
             BionicFuncId::Fprintf | BionicFuncId::Vfprintf => {
+                let stream = cpu.reg(Reg::R0);
                 let fmt_ptr = GuestAddr::new(cpu.reg(Reg::R1));
                 let fmt = Self::read_c_string(mem, fmt_ptr).unwrap_or_default();
-                let len = fmt.len() as u32;
-                self.logs.push(LogMessage {
-                    priority: 3,
-                    tag: "stderr".to_string(),
-                    text: fmt,
-                });
+                let formatted = if func_id == BionicFuncId::Fprintf {
+                    let args = [cpu.reg(Reg::R2), cpu.reg(Reg::R3)];
+                    let sp = GuestAddr::new(cpu.reg(Reg::SP));
+                    format_c_string_args(&fmt, &args, sp, mem).unwrap_or(fmt)
+                } else {
+                    let ap = GuestAddr::new(cpu.reg(Reg::R2));
+                    format_c_string_args(&fmt, &[], ap, mem).unwrap_or(fmt)
+                };
+                let len = formatted.len() as u32;
+                if let Some(file) = self.host_file_streams.get_mut(&stream) {
+                    use std::io::Write;
+                    let _ = file.write_all(formatted.as_bytes());
+                } else {
+                    let is_err = stream == self.stub_base.add(0x4100).as_u32();
+                    Self::log_guest_stdio(is_err, &formatted);
+                    self.logs.push(LogMessage {
+                        priority: 3,
+                        tag: if is_err { "stderr" } else { "stdout" }.to_string(),
+                        text: formatted,
+                    });
+                }
                 cpu.set_reg(Reg::R0, len);
             }
 
-            // sscanf(str, fmt, ...) → stub returning 0 (no items matched)
-            BionicFuncId::Sscanf => {
-                cpu.set_reg(Reg::R0, 0);
+            // sscanf(str, fmt, ...) / vsscanf(str, fmt, va_list)
+            BionicFuncId::Sscanf | BionicFuncId::Vsscanf => {
+                let str_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                let fmt_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                if str_ptr.as_u32() == 0 || fmt_ptr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                } else {
+                    let input = Self::read_c_string_bytes(mem, str_ptr)?;
+                    let fmt = Self::read_c_string_bytes(mem, fmt_ptr)?;
+                    let r2 = cpu.reg(Reg::R2);
+                    let r3 = cpu.reg(Reg::R3);
+                    let sp = GuestAddr::new(cpu.reg(Reg::SP));
+                    let matched = if func_id == BionicFuncId::Sscanf {
+                        let args = [r2, r3];
+                        scanf_c_bytes_args(&input, &fmt, &args, sp, mem)?.0
+                    } else {
+                        scanf_c_bytes_args(&input, &fmt, &[], GuestAddr::new(r2), mem)?.0
+                    };
+                    cpu.set_reg(Reg::R0, matched as u32);
+                }
             }
 
-            // vsprintf(buf, fmt, va_list) → copy fmt into buf
+            // fscanf(FILE* stream, fmt, ...)
+            BionicFuncId::Fscanf => {
+                let stream = cpu.reg(Reg::R0);
+                let fmt_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                if fmt_ptr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                } else {
+                    let fmt = Self::read_c_string_bytes(mem, fmt_ptr)?;
+                    let args = [cpu.reg(Reg::R2), cpu.reg(Reg::R3)];
+                    let sp = GuestAddr::new(cpu.reg(Reg::SP));
+                    let matched = self.scanf_stream(stream, &fmt, &args, sp, mem)?;
+                    cpu.set_reg(Reg::R0, matched as u32);
+                }
+            }
+
+            // vsprintf(buf, fmt, va_list)
             BionicFuncId::Vsprintf => {
                 let buf_ptr  = GuestAddr::new(cpu.reg(Reg::R0));
                 let fmt_ptr  = GuestAddr::new(cpu.reg(Reg::R1));
-                let fmt = Self::read_c_string(mem, fmt_ptr).unwrap_or_default();
-                let bytes = fmt.as_bytes();
-                for (i, &b) in bytes.iter().enumerate() {
-                    mem.write_u8(buf_ptr.add(i as u32), b)?;
+                let ap       = GuestAddr::new(cpu.reg(Reg::R2));
+                let fmt = Self::read_c_string(mem, fmt_ptr)?;
+                let formatted = format_c_string_args(&fmt, &[], ap, mem)?;
+                let bytes = formatted.as_bytes();
+                if buf_ptr.as_u32() != 0 {
+                    mem.write_bytes(buf_ptr, bytes)?;
+                    mem.write_u8(buf_ptr.add(bytes.len() as u32), 0)?;
                 }
-                mem.write_u8(buf_ptr.add(bytes.len() as u32), 0)?;
                 cpu.set_reg(Reg::R0, bytes.len() as u32);
             }
 
-            // vsnprintf(buf, size, fmt, va_list) → copy fmt into buf up to size
+            // vsnprintf(buf, size, fmt, va_list)
             BionicFuncId::Vsnprintf => {
                 let buf_ptr  = GuestAddr::new(cpu.reg(Reg::R0));
                 let size     = cpu.reg(Reg::R1) as usize;
                 let fmt_ptr  = GuestAddr::new(cpu.reg(Reg::R2));
-                let fmt = Self::read_c_string(mem, fmt_ptr).unwrap_or_default();
-                let bytes = fmt.as_bytes();
-                let to_write = if size > 0 { (bytes.len()).min(size - 1) } else { 0 };
-                for i in 0..to_write {
-                    mem.write_u8(buf_ptr.add(i as u32), bytes[i])?;
-                }
-                if size > 0 {
+                let ap       = GuestAddr::new(cpu.reg(Reg::R3));
+                let fmt = Self::read_c_string(mem, fmt_ptr)?;
+                let formatted = format_c_string_args(&fmt, &[], ap, mem)?;
+                let bytes = formatted.as_bytes();
+                if size > 0 && buf_ptr.as_u32() != 0 {
+                    let to_write = bytes.len().min(size - 1);
+                    mem.write_bytes(buf_ptr, &bytes[..to_write])?;
                     mem.write_u8(buf_ptr.add(to_write as u32), 0)?;
                 }
                 cpu.set_reg(Reg::R0, bytes.len() as u32);
             }
 
-            // asprintf(char** strp, fmt, ...) → allocate heap buffer with fmt copy
+            // asprintf(char** strp, fmt, ...) / vasprintf(char** strp, fmt, va_list)
             BionicFuncId::Asprintf | BionicFuncId::Vasprintf => {
                 let strp_ptr = GuestAddr::new(cpu.reg(Reg::R0));
                 let fmt_ptr  = GuestAddr::new(cpu.reg(Reg::R1));
-                let fmt = Self::read_c_string(mem, fmt_ptr).unwrap_or_default();
-                let bytes = fmt.as_bytes();
+                let fmt = Self::read_c_string(mem, fmt_ptr)?;
+                let formatted = if func_id == BionicFuncId::Asprintf {
+                    let args = [cpu.reg(Reg::R2), cpu.reg(Reg::R3)];
+                    let sp = GuestAddr::new(cpu.reg(Reg::SP));
+                    format_c_string_args(&fmt, &args, sp, mem)?
+                } else {
+                    let ap = GuestAddr::new(cpu.reg(Reg::R2));
+                    format_c_string_args(&fmt, &[], ap, mem)?
+                };
+                let bytes = formatted.as_bytes();
                 let buf = self.heap_alloc(bytes.len() as u32 + 1);
                 if buf.as_u32() != 0 {
-                    for (i, &b) in bytes.iter().enumerate() {
-                        mem.write_u8(buf.add(i as u32), b)?;
-                    }
+                    mem.write_bytes(buf, bytes)?;
                     mem.write_u8(buf.add(bytes.len() as u32), 0)?;
                     if strp_ptr.as_u32() != 0 {
                         mem.write_u32(strp_ptr, buf.as_u32())?;
@@ -13696,30 +15333,37 @@ impl BionicBridge {
 
                 if len == 0 {
                     cpu.set_reg(Reg::R0, u32::MAX); // MAP_FAILED
-                } else {
-                    let aligned_len = (len + 0xFFF) & !0xFFF;
+                } else if let Some(aligned_len) = len.checked_add(0xFFF).map(|v| v & !0xFFF) {
                     let map_addr = if req_addr != 0 {
-                        GuestAddr::new(req_addr)
+                        Some(GuestAddr::new(req_addr))
+                    } else if let Ok(len_u32) = u32::try_from(aligned_len) {
+                        self.alloc_mmap_bytes(len_u32, 0x1000, true)
                     } else {
-                        let addr = self.mmap_current;
-                        self.mmap_current = self.mmap_current.add(aligned_len as u32);
-                        addr
+                        None
                     };
 
-                    let _ = mem.commit_range(map_addr, aligned_len);
-                    let _ = mem.mprotect(map_addr, aligned_len, prot);
+                    if let Some(map_addr) = map_addr {
+                        let _ = mem.commit_range(map_addr, aligned_len);
+                        let _ = mem.mprotect(map_addr, aligned_len, prot);
 
-                    if let Some(ashmem) = self.vfs.ashmem_regions.get(&fd) {
-                        if let Ok(lock) = ashmem.data.lock() {
-                            let copy_len = aligned_len.min(lock.len());
-                            if copy_len > 0 {
-                                let _ = mem.write_bytes(map_addr, &lock[..copy_len]);
+                        if let Some(ashmem) = self.vfs.ashmem_regions.get(&fd) {
+                            if let Ok(lock) = ashmem.data.lock() {
+                                let copy_len = aligned_len.min(lock.len());
+                                if copy_len > 0 {
+                                    let _ = mem.write_bytes(map_addr, &lock[..copy_len]);
+                                }
                             }
                         }
-                    }
 
-                    self.mmap_regions.insert(map_addr.as_u32(), aligned_len);
-                    cpu.set_reg(Reg::R0, map_addr.as_u32());
+                        self.mmap_regions.insert(map_addr.as_u32(), aligned_len);
+                        cpu.set_reg(Reg::R0, map_addr.as_u32());
+                    } else {
+                        self.write_errno(mem, 12); // ENOMEM
+                        cpu.set_reg(Reg::R0, u32::MAX); // MAP_FAILED
+                    }
+                } else {
+                    self.write_errno(mem, 12); // ENOMEM
+                    cpu.set_reg(Reg::R0, u32::MAX); // MAP_FAILED
                 }
             }
             BionicFuncId::Munmap => {
@@ -13747,20 +15391,28 @@ impl BionicBridge {
                 } else if new_size <= old_size {
                     self.mmap_regions.insert(old_addr.as_u32(), new_size);
                     cpu.set_reg(Reg::R0, old_addr.as_u32());
-                } else {
-                    let aligned_new = (new_size + 0xFFF) & !0xFFF;
-                    let new_addr = self.mmap_current;
-                    self.mmap_current = self.mmap_current.add(aligned_new as u32);
-                    let _ = mem.commit_range(new_addr, aligned_new);
-                    let _ = mem.mprotect(new_addr, aligned_new, 0x3);
-                    let copy_len = old_size.min(new_size);
-                    let mut buf = vec![0u8; copy_len];
-                    if mem.read_bytes(old_addr, &mut buf).is_ok() {
-                        let _ = mem.write_bytes(new_addr, &buf);
+                } else if let Some(aligned_new) = new_size.checked_add(0xFFF).map(|v| v & !0xFFF) {
+                    let new_addr = u32::try_from(aligned_new)
+                        .ok()
+                        .and_then(|n| self.alloc_mmap_bytes(n, 0x1000, true));
+                    if let Some(new_addr) = new_addr {
+                        let _ = mem.commit_range(new_addr, aligned_new);
+                        let _ = mem.mprotect(new_addr, aligned_new, 0x3);
+                        let copy_len = old_size.min(new_size);
+                        let mut buf = vec![0u8; copy_len];
+                        if mem.read_bytes(old_addr, &mut buf).is_ok() {
+                            let _ = mem.write_bytes(new_addr, &buf);
+                        }
+                        self.mmap_regions.remove(&old_addr.as_u32());
+                        self.mmap_regions.insert(new_addr.as_u32(), aligned_new);
+                        cpu.set_reg(Reg::R0, new_addr.as_u32());
+                    } else {
+                        self.write_errno(mem, 12); // ENOMEM
+                        cpu.set_reg(Reg::R0, u32::MAX);
                     }
-                    self.mmap_regions.remove(&old_addr.as_u32());
-                    self.mmap_regions.insert(new_addr.as_u32(), aligned_new);
-                    cpu.set_reg(Reg::R0, new_addr.as_u32());
+                } else {
+                    self.write_errno(mem, 12); // ENOMEM
+                    cpu.set_reg(Reg::R0, u32::MAX);
                 }
             }
             BionicFuncId::Mlock | BionicFuncId::Munlock | BionicFuncId::Mlockall | BionicFuncId::Munlockall => {
@@ -14036,54 +15688,246 @@ impl BionicBridge {
                 let size = cpu.reg(Reg::R1) as usize;
                 let nmemb = cpu.reg(Reg::R2) as usize;
                 let stream = cpu.reg(Reg::R3);
-                let total = size * nmemb;
-                if total > 0 && ptr.as_u32() != 0 {
-                    let mut buf = vec![0u8; total.min(1024)];
-                    let _ = mem.read_bytes(ptr, &mut buf);
-                    let text = String::from_utf8_lossy(&buf);
-                    if stream == self.stub_base.add(0x4100).as_u32() {
-                        eprint!("[Guest stderr] {}", text);
-                    } else if stream == self.stub_base.add(0x4080).as_u32() {
-                        print!("[Guest stdout] {}", text);
+                let total_opt = size.checked_mul(nmemb);
+                if ptr.as_u32() == 0 || size == 0 || nmemb == 0 || total_opt.is_none() {
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let total = total_opt.unwrap();
+                    if let Some(file) = self.host_file_streams.get_mut(&stream) {
+                        use std::io::Write;
+                        let mut buf = vec![0u8; total];
+                        if mem.read_bytes(ptr, &mut buf).is_ok() {
+                            let mut written = 0usize;
+                            while written < total {
+                                match file.write(&buf[written..]) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => written += n,
+                                }
+                            }
+                            cpu.set_reg(Reg::R0, (written / size) as u32);
+                        } else {
+                            cpu.set_reg(Reg::R0, 0);
+                        }
+                    } else if self.vfs_file_streams.contains_key(&stream) {
+                        // Read-only VFS stream cannot be written
+                        cpu.set_reg(Reg::R0, 0);
+                    } else if stream == self.stub_base.add(0x4100).as_u32()
+                        || stream == self.stub_base.add(0x4080).as_u32()
+                    {
+                        let mut buf = vec![0u8; total.min(4096)];
+                        let _ = mem.read_bytes(ptr, &mut buf);
+                        let text = String::from_utf8_lossy(&buf);
+                        Self::log_guest_stdio(stream == self.stub_base.add(0x4100).as_u32(), &text);
+                        cpu.set_reg(Reg::R0, nmemb as u32);
+                    } else {
+                        cpu.set_reg(Reg::R0, 0);
                     }
                 }
-                cpu.set_reg(Reg::R0, nmemb as u32);
             }
             BionicFuncId::Fopen => {
                 let path_addr = GuestAddr::new(cpu.reg(Reg::R0));
+                let mode_addr = GuestAddr::new(cpu.reg(Reg::R1));
                 let path = Self::read_c_string(mem, path_addr).unwrap_or_default();
+                let mode = Self::read_c_string(mem, mode_addr).unwrap_or_else(|_| "r".to_string());
+                let is_readonly = !mode.contains('+') && !mode.contains('w') && !mode.contains('a');
                 if path.starts_with("/dev/") || path.ends_with(".log") || path.is_empty() {
                     cpu.set_reg(Reg::R0, self.stub_base.add(0x4080).as_u32());
+                } else if path == "/proc/self/maps" || (is_readonly && self.vfs.get_file(&path).is_some()) {
+                    let content = self.vfs.get_file(&path).unwrap_or_else(||
+                        std::sync::Arc::new(self.vfs.generate_proc_maps(&[]).into_bytes())
+                    );
+                    let handle = self.alloc_stdio_stream(mem, &mode)?;
+                    if handle != 0 {
+                        self.vfs_file_streams.insert(handle, (content, 0));
+                    }
+                    cpu.set_reg(Reg::R0, handle);
+                } else {
+                    let mut opts = std::fs::OpenOptions::new();
+                    if mode.contains('+') {
+                        opts.read(true).write(true);
+                    } else if mode.contains('w') {
+                        opts.write(true).create(true).truncate(true);
+                    } else if mode.contains('a') {
+                        opts.append(true).create(true);
+                    } else {
+                        opts.read(true);
+                    }
+                    match opts.open(self.vfs.host_open_path(&path)) {
+                        Ok(f) => {
+                            let handle = self.alloc_stdio_stream(mem, &mode)?;
+                            if handle != 0 {
+                                self.host_file_streams.insert(handle, f);
+                            }
+                            eprintln!("Walzer32 Bionic: fopen('{}', '{}') -> 0x{:08x}", path, mode, handle);
+                            cpu.set_reg(Reg::R0, handle);
+                        }
+                        Err(e) => {
+                            eprintln!("Walzer32 Bionic: fopen('{}', '{}') failed: {}", path, mode, e);
+                            cpu.set_reg(Reg::R0, 0);
+                        }
+                    }
+                }
+            }
+            BionicFuncId::Fclose => {
+                let stream = cpu.reg(Reg::R0);
+                let closed_host = self.host_file_streams.remove(&stream).is_some();
+                let closed_vfs = self.vfs_file_streams.remove(&stream).is_some();
+                if closed_host || closed_vfs {
+                    self.free_guest_memory(stream);
+                }
+                let is_std = stream == self.stub_base.add(0x4080).as_u32()
+                    || stream == self.stub_base.add(0x4100).as_u32();
+                cpu.set_reg(
+                    Reg::R0,
+                    if closed_host || closed_vfs || is_std { 0 } else { u32::MAX },
+                );
+            }
+            BionicFuncId::Fflush | BionicFuncId::Clearerr => {
+                let stream = cpu.reg(Reg::R0);
+                if let Some(file) = self.host_file_streams.get_mut(&stream) {
+                    use std::io::Write;
+                    let _ = file.flush();
+                }
+                cpu.set_reg(Reg::R0, 0);
+            }
+            BionicFuncId::Fread => {
+                let ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                let size = cpu.reg(Reg::R1) as usize;
+                let nmemb = cpu.reg(Reg::R2) as usize;
+                let stream = cpu.reg(Reg::R3);
+                let total_opt = size.checked_mul(nmemb);
+                if ptr.as_u32() == 0 || size == 0 || nmemb == 0 || total_opt.is_none() {
+                    cpu.set_reg(Reg::R0, 0);
+                } else if let Some((bytes, pos)) = self.vfs_file_streams.get_mut(&stream) {
+                    let total = total_opt.unwrap();
+                    let avail = bytes.len().saturating_sub(*pos);
+                    let to_read = total.min(avail);
+                    if to_read > 0 && mem.write_bytes(ptr, &bytes[*pos..*pos + to_read]).is_ok() {
+                        *pos += to_read;
+                        cpu.set_reg(Reg::R0, (to_read / size) as u32);
+                    } else {
+                        cpu.set_reg(Reg::R0, 0);
+                    }
+                } else if let Some(file) = self.host_file_streams.get_mut(&stream) {
+                    use std::io::Read;
+                    let total = total_opt.unwrap();
+                    let mut buf = vec![0u8; total];
+                    match file.read(&mut buf) {
+                        Ok(bytes_read) => {
+                            if mem.write_bytes(ptr, &buf[..bytes_read]).is_ok() {
+                                cpu.set_reg(Reg::R0, (bytes_read / size) as u32);
+                            } else {
+                                cpu.set_reg(Reg::R0, 0);
+                            }
+                        }
+                        Err(_) => {
+                            cpu.set_reg(Reg::R0, 0);
+                        }
+                    }
                 } else {
                     cpu.set_reg(Reg::R0, 0);
                 }
             }
-            BionicFuncId::Fclose | BionicFuncId::Fflush | BionicFuncId::Clearerr => {
-                cpu.set_reg(Reg::R0, 0);
+            BionicFuncId::Fseek => {
+                let stream = cpu.reg(Reg::R0);
+                let offset = cpu.reg(Reg::R1) as i32 as i64;
+                let whence = cpu.reg(Reg::R2) as i32;
+                if let Some((bytes, pos)) = self.vfs_file_streams.get_mut(&stream) {
+                    let new_pos = match whence {
+                        0 => Some(offset),
+                        1 => (*pos as i64).checked_add(offset),
+                        2 => (bytes.len() as i64).checked_add(offset),
+                        _ => None,
+                    };
+                    if let Some(p) = new_pos.filter(|&p| p >= 0) {
+                        *pos = p as usize;
+                        cpu.set_reg(Reg::R0, 0);
+                    } else {
+                        cpu.set_reg(Reg::R0, u32::MAX);
+                    }
+                } else if let Some(file) = self.host_file_streams.get_mut(&stream) {
+                    use std::io::{Seek, SeekFrom};
+                    let seek_from = match whence {
+                        0 => (offset >= 0).then_some(SeekFrom::Start(offset as u64)),
+                        1 => Some(SeekFrom::Current(offset)),
+                        2 => Some(SeekFrom::End(offset)),
+                        _ => None,
+                    };
+                    match seek_from.and_then(|sf| file.seek(sf).ok()) {
+                        Some(_) => cpu.set_reg(Reg::R0, 0),
+                        None => cpu.set_reg(Reg::R0, u32::MAX),
+                    }
+                } else {
+                    cpu.set_reg(Reg::R0, u32::MAX);
+                }
             }
-            BionicFuncId::Fread => {
-                cpu.set_reg(Reg::R0, 0);
-            }
-            BionicFuncId::Fseek | BionicFuncId::Ftell => {
-                cpu.set_reg(Reg::R0, 0);
+            BionicFuncId::Ftell => {
+                let stream = cpu.reg(Reg::R0);
+                if let Some((_, pos)) = self.vfs_file_streams.get(&stream) {
+                    cpu.set_reg(Reg::R0, *pos as u32);
+                } else if let Some(file) = self.host_file_streams.get_mut(&stream) {
+                    use std::io::Seek;
+                    match file.stream_position() {
+                        Ok(pos) => cpu.set_reg(Reg::R0, pos as u32),
+                        Err(_) => cpu.set_reg(Reg::R0, u32::MAX),
+                    }
+                } else {
+                    cpu.set_reg(Reg::R0, u32::MAX);
+                }
             }
             BionicFuncId::Fgetc => {
-                cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                let stream = cpu.reg(Reg::R0);
+                let val = self.read_stream_byte(stream).map_or(0xFFFF_FFFF, |b| b as u32);
+                cpu.set_reg(Reg::R0, val);
             }
             BionicFuncId::Fgets => {
-                cpu.set_reg(Reg::R0, 0);
+                let s_addr = GuestAddr::new(cpu.reg(Reg::R0));
+                let size = cpu.reg(Reg::R1) as i32;
+                let stream = cpu.reg(Reg::R2);
+                if s_addr.as_u32() == 0 || size <= 0 {
+                    cpu.set_reg(Reg::R0, 0);
+                } else if size == 1 {
+                    mem.write_u8(s_addr, 0)?;
+                    cpu.set_reg(Reg::R0, s_addr.as_u32());
+                } else {
+                    let max_bytes = (size - 1) as usize;
+                    let mut buf = Vec::with_capacity(max_bytes.min(256));
+                    while buf.len() < max_bytes {
+                        let Some(b) = self.read_stream_byte(stream) else {
+                            break;
+                        };
+                        buf.push(b);
+                        if b == b'\n' {
+                            break;
+                        }
+                    }
+                    if buf.is_empty() {
+                        cpu.set_reg(Reg::R0, 0);
+                    } else {
+                        mem.write_bytes(s_addr, &buf)?;
+                        mem.write_u8(s_addr.add(buf.len() as u32), 0)?;
+                        cpu.set_reg(Reg::R0, s_addr.as_u32());
+                    }
+                }
             }
             BionicFuncId::Fputc => {
                 let c = cpu.reg(Reg::R0) as u8;
                 cpu.set_reg(Reg::R0, c as u32);
             }
             BionicFuncId::Fputs => {
+                let str_addr = GuestAddr::new(cpu.reg(Reg::R0));
+                let stream = cpu.reg(Reg::R1);
+                if str_addr.as_u32() != 0 {
+                    if let Ok(s) = Self::read_c_string(mem, str_addr) {
+                        Self::log_guest_stdio(stream == self.stub_base.add(0x4100).as_u32(), &s);
+                    }
+                }
                 cpu.set_reg(Reg::R0, 1);
             }
             BionicFuncId::Puts => {
                 let str_addr = GuestAddr::new(cpu.reg(Reg::R0));
                 let s = Self::read_c_string(mem, str_addr).unwrap_or_default();
-                eprintln!("[Guest puts] {}", s);
+                Self::log_guest_stdio(false, &s);
                 cpu.set_reg(Reg::R0, 1);
             }
             BionicFuncId::Valloc => {
@@ -14105,7 +15949,23 @@ impl BionicBridge {
                 cpu.set_reg(Reg::R0, found_addr);
             }
             BionicFuncId::Mkstemp => {
-                cpu.set_reg(Reg::R0, 50);
+                let tmpl_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                if tmpl_ptr.as_u32() == 0 {
+                    self.write_errno(mem, 22);
+                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                } else {
+                    let mut tmpl = Self::read_c_string(mem, tmpl_ptr)?;
+                    if let Some(pos) = tmpl.rfind("XXXXXX") {
+                        self.rng_seed = self.rng_seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let suffix = format!("{:06x}", self.rng_seed & 0x00FF_FFFF);
+                        tmpl.replace_range(pos..pos + 6, &suffix);
+                        mem.write_bytes(tmpl_ptr, tmpl.as_bytes())?;
+                        mem.write_u8(tmpl_ptr.add(tmpl.len() as u32), 0)?;
+                    }
+                    self.vfs.register_file(&tmpl, Vec::new());
+                    let fd = self.vfs.open(&tmpl, 2).unwrap_or_else(|_| self.alloc_guest_fd());
+                    cpu.set_reg(Reg::R0, fd);
+                }
             }
             BionicFuncId::Sleep => {
                 cpu.set_reg(Reg::R0, 0);
@@ -14140,20 +16000,6 @@ impl BionicBridge {
                 let res = s1_sub.to_ascii_lowercase().cmp(&s2_sub.to_ascii_lowercase()) as i32;
                 cpu.set_reg(Reg::R0, res as u32);
             }
-            BionicFuncId::Strtoull => {
-                let s_addr = GuestAddr::new(cpu.reg(Reg::R0));
-                let endptr = GuestAddr::new(cpu.reg(Reg::R1));
-                let base = cpu.reg(Reg::R2);
-                let s = Self::read_c_string(mem, s_addr).unwrap_or_default();
-                let trimmed = s.trim();
-                let radix = if base == 0 { 10 } else { base };
-                let val = u64::from_str_radix(trimmed, radix).unwrap_or(0);
-                if endptr.as_u32() != 0 {
-                    mem.write_u32(endptr, s_addr.add(trimmed.len() as u32).as_u32())?;
-                }
-                cpu.set_reg(Reg::R0, val as u32);
-                cpu.set_reg(Reg::R1, (val >> 32) as u32);
-            }
             BionicFuncId::Bcopy => {
                 let src = GuestAddr::new(cpu.reg(Reg::R0));
                 let dst = GuestAddr::new(cpu.reg(Reg::R1));
@@ -14177,17 +16023,356 @@ impl BionicBridge {
                 eprintln!("[Walzer32] __cxa_call_unexpected called");
                 cpu.set_reg(Reg::R0, 0);
             }
-            BionicFuncId::DeflateStub => {
-                cpu.set_reg(Reg::R0, 0);
+            BionicFuncId::Crc32 => {
+                let crc = cpu.reg(Reg::R0);
+                let buf_ptr = cpu.reg(Reg::R1);
+                let len = cpu.reg(Reg::R2) as usize;
+                if buf_ptr == 0 {
+                    cpu.set_reg(Reg::R0, 0);
+                } else if len == 0 {
+                    cpu.set_reg(Reg::R0, crc);
+                } else {
+                    let mut data = vec![0u8; len.min(64 * 1024 * 1024)];
+                    mem.read_bytes(GuestAddr::new(buf_ptr), &mut data)?;
+                    cpu.set_reg(Reg::R0, crate::bionic_zlib::crc32_update(crc, &data));
+                }
+            }
+            BionicFuncId::Adler32 => {
+                let adler = cpu.reg(Reg::R0);
+                let buf_ptr = cpu.reg(Reg::R1);
+                let len = cpu.reg(Reg::R2) as usize;
+                if buf_ptr == 0 {
+                    cpu.set_reg(Reg::R0, 1);
+                } else if len == 0 {
+                    cpu.set_reg(Reg::R0, adler);
+                } else {
+                    let mut data = vec![0u8; len.min(64 * 1024 * 1024)];
+                    mem.read_bytes(GuestAddr::new(buf_ptr), &mut data)?;
+                    cpu.set_reg(Reg::R0, crate::bionic_zlib::adler32_update(adler, &data));
+                }
+            }
+            BionicFuncId::Uncompress => {
+                let dest_ptr = cpu.reg(Reg::R0);
+                let dest_len_ptr = cpu.reg(Reg::R1);
+                let src_ptr = cpu.reg(Reg::R2);
+                let src_len = cpu.reg(Reg::R3) as usize;
+                if dest_ptr == 0 || dest_len_ptr == 0 || (src_ptr == 0 && src_len > 0) {
+                    cpu.set_reg(Reg::R0, crate::bionic_zlib::Z_STREAM_ERROR as u32);
+                } else {
+                    let max_out = mem.read_u32(GuestAddr::new(dest_len_ptr))? as usize;
+                    let mut src = vec![0u8; src_len.min(64 * 1024 * 1024)];
+                    if !src.is_empty() {
+                        mem.read_bytes(GuestAddr::new(src_ptr), &mut src)?;
+                    }
+                    match crate::bionic_zlib::zlib_uncompress(&src, max_out) {
+                        Ok(out) => {
+                            if !out.is_empty() {
+                                mem.write_bytes(GuestAddr::new(dest_ptr), &out)?;
+                            }
+                            mem.write_u32(GuestAddr::new(dest_len_ptr), out.len() as u32)?;
+                            cpu.set_reg(Reg::R0, crate::bionic_zlib::Z_OK as u32);
+                        }
+                        Err(code) => {
+                            cpu.set_reg(Reg::R0, code as u32);
+                        }
+                    }
+                }
+            }
+            BionicFuncId::Compress | BionicFuncId::Compress2 => {
+                let dest_ptr = cpu.reg(Reg::R0);
+                let dest_len_ptr = cpu.reg(Reg::R1);
+                let src_ptr = cpu.reg(Reg::R2);
+                let src_len = cpu.reg(Reg::R3) as usize;
+                let level = if matches!(func_id, BionicFuncId::Compress2) {
+                    mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(6) as i32
+                } else {
+                    6
+                };
+                if dest_ptr == 0 || dest_len_ptr == 0 || (src_ptr == 0 && src_len > 0) {
+                    cpu.set_reg(Reg::R0, crate::bionic_zlib::Z_STREAM_ERROR as u32);
+                } else {
+                    let max_out = mem.read_u32(GuestAddr::new(dest_len_ptr))? as usize;
+                    let mut src = vec![0u8; src_len.min(64 * 1024 * 1024)];
+                    if !src.is_empty() {
+                        mem.read_bytes(GuestAddr::new(src_ptr), &mut src)?;
+                    }
+                    let compressed = crate::bionic_zlib::zlib_compress(&src, level);
+                    if compressed.len() > max_out {
+                        cpu.set_reg(Reg::R0, crate::bionic_zlib::Z_BUF_ERROR as u32);
+                    } else {
+                        if !compressed.is_empty() {
+                            mem.write_bytes(GuestAddr::new(dest_ptr), &compressed)?;
+                        }
+                        mem.write_u32(GuestAddr::new(dest_len_ptr), compressed.len() as u32)?;
+                        cpu.set_reg(Reg::R0, crate::bionic_zlib::Z_OK as u32);
+                    }
+                }
+            }
+            BionicFuncId::CompressBound => {
+                let src_len = cpu.reg(Reg::R0);
+                cpu.set_reg(Reg::R0, crate::bionic_zlib::compress_bound(src_len));
+            }
+            BionicFuncId::InflateInit | BionicFuncId::InflateInit2 => {
+                let strm_addr = GuestAddr::new(cpu.reg(Reg::R0));
+                let window_bits = if matches!(func_id, BionicFuncId::InflateInit2) {
+                    cpu.reg(Reg::R1) as i32
+                } else {
+                    15
+                };
+                if strm_addr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, crate::bionic_zlib::Z_STREAM_ERROR as u32);
+                } else {
+                    match crate::bionic_zlib::ZlibInflateStream::new(window_bits) {
+                        Ok(stream) => {
+                            crate::bionic_zlib::init_guest_zstream_fields(mem, strm_addr)?;
+                            self.zlib_inflate_streams.insert(strm_addr.as_u32(), stream);
+                            cpu.set_reg(Reg::R0, crate::bionic_zlib::Z_OK as u32);
+                        }
+                        Err(code) => {
+                            cpu.set_reg(Reg::R0, code as u32);
+                        }
+                    }
+                }
+            }
+            BionicFuncId::Inflate => {
+                let strm_ptr = cpu.reg(Reg::R0);
+                let flush = cpu.reg(Reg::R1) as i32;
+                let res_code = Self::step_zstream_guest(strm_ptr, mem, |in_buf, out_buf| {
+                    if let Some(stream) = self.zlib_inflate_streams.get_mut(&strm_ptr) {
+                        let (st, cons, writ) = stream.step(in_buf, out_buf, flush);
+                        (st, cons, writ, stream.adler)
+                    } else {
+                        (crate::bionic_zlib::Z_STREAM_ERROR, 0, 0, 1)
+                    }
+                })?;
+                cpu.set_reg(Reg::R0, res_code as u32);
+            }
+            BionicFuncId::InflateReset => {
+                let strm_ptr = cpu.reg(Reg::R0);
+                let code = if let Some(stream) = self.zlib_inflate_streams.get_mut(&strm_ptr) {
+                    let st = stream.reset();
+                    if st == crate::bionic_zlib::Z_OK {
+                        crate::bionic_zlib::init_guest_zstream_fields(mem, GuestAddr::new(strm_ptr))?;
+                    }
+                    st
+                } else {
+                    crate::bionic_zlib::Z_STREAM_ERROR
+                };
+                cpu.set_reg(Reg::R0, code as u32);
+            }
+            BionicFuncId::InflateEnd => {
+                let strm_ptr = cpu.reg(Reg::R0);
+                let code = if self.zlib_inflate_streams.remove(&strm_ptr).is_some() {
+                    let _ = mem.write_u32(
+                        GuestAddr::new(strm_ptr).add(crate::bionic_zlib::zstream_off::STATE),
+                        0,
+                    );
+                    crate::bionic_zlib::Z_OK
+                } else {
+                    crate::bionic_zlib::Z_STREAM_ERROR
+                };
+                cpu.set_reg(Reg::R0, code as u32);
+            }
+            BionicFuncId::DeflateInit | BionicFuncId::DeflateInit2 => {
+                let strm_addr = GuestAddr::new(cpu.reg(Reg::R0));
+                let level = cpu.reg(Reg::R1) as i32;
+                let (window_bits, strategy) = if matches!(func_id, BionicFuncId::DeflateInit2) {
+                    let wb = cpu.reg(Reg::R3) as i32;
+                    let strat = mem.read_u32(GuestAddr::new(cpu.sp()).add(4)).unwrap_or(0) as i32;
+                    (wb, strat)
+                } else {
+                    (15, 0)
+                };
+                if strm_addr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, crate::bionic_zlib::Z_STREAM_ERROR as u32);
+                } else {
+                    match crate::bionic_zlib::ZlibDeflateStream::new(level, window_bits, strategy) {
+                        Ok(stream) => {
+                            crate::bionic_zlib::init_guest_zstream_fields(mem, strm_addr)?;
+                            self.zlib_deflate_streams.insert(strm_addr.as_u32(), stream);
+                            cpu.set_reg(Reg::R0, crate::bionic_zlib::Z_OK as u32);
+                        }
+                        Err(code) => {
+                            cpu.set_reg(Reg::R0, code as u32);
+                        }
+                    }
+                }
+            }
+            BionicFuncId::Deflate => {
+                let strm_ptr = cpu.reg(Reg::R0);
+                let flush = cpu.reg(Reg::R1) as i32;
+                let res_code = Self::step_zstream_guest(strm_ptr, mem, |in_buf, out_buf| {
+                    if let Some(stream) = self.zlib_deflate_streams.get_mut(&strm_ptr) {
+                        let (st, cons, writ) = stream.step(in_buf, out_buf, flush);
+                        (st, cons, writ, stream.adler)
+                    } else {
+                        (crate::bionic_zlib::Z_STREAM_ERROR, 0, 0, 1)
+                    }
+                })?;
+                cpu.set_reg(Reg::R0, res_code as u32);
+            }
+            BionicFuncId::DeflateReset => {
+                let strm_ptr = cpu.reg(Reg::R0);
+                let code = if let Some(stream) = self.zlib_deflate_streams.get_mut(&strm_ptr) {
+                    let st = stream.reset();
+                    if st == crate::bionic_zlib::Z_OK {
+                        crate::bionic_zlib::init_guest_zstream_fields(mem, GuestAddr::new(strm_ptr))?;
+                    }
+                    st
+                } else {
+                    crate::bionic_zlib::Z_STREAM_ERROR
+                };
+                cpu.set_reg(Reg::R0, code as u32);
+            }
+            BionicFuncId::DeflateEnd => {
+                let strm_ptr = cpu.reg(Reg::R0);
+                let code = if self.zlib_deflate_streams.remove(&strm_ptr).is_some() {
+                    let _ = mem.write_u32(
+                        GuestAddr::new(strm_ptr).add(crate::bionic_zlib::zstream_off::STATE),
+                        0,
+                    );
+                    crate::bionic_zlib::Z_OK
+                } else {
+                    crate::bionic_zlib::Z_STREAM_ERROR
+                };
+                cpu.set_reg(Reg::R0, code as u32);
             }
             BionicFuncId::ExitStub => {
+                let retval = cpu.reg(Reg::R0);
+                self.pending_blocking_op = Some(BlockingBionicOp::ExitThread { retval });
+                cpu.set_reg(Reg::R0, retval);
+            }
+            BionicFuncId::Rmdir => {
+                // rmdir(path) -> 0 or -1. Only empty directories in the app data tree exist.
+                let path_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                if path_ptr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let path = Self::read_c_string(mem, path_ptr)?;
+                    let resolved = self.vfs.resolve_path(&path);
+                    if self.vfs.host_data_path(&resolved).is_some() {
+                        match self.vfs.rmdir_app_dir(&path) {
+                            Ok(()) => cpu.set_reg(Reg::R0, 0),
+                            Err(errno) => {
+                                self.write_errno(mem, (-errno) as u32);
+                                cpu.set_reg(Reg::R0, u32::MAX);
+                            }
+                        }
+                    } else {
+                        cpu.set_reg(Reg::R0, 0);
+                    }
+                }
+            }
+            BionicFuncId::Utime | BionicFuncId::PthreadSetschedparam => {
                 cpu.set_reg(Reg::R0, 0);
             }
-            BionicFuncId::Rmdir | BionicFuncId::Utime | BionicFuncId::PthreadSetschedparam => {
-                cpu.set_reg(Reg::R0, 0);
+            BionicFuncId::Fpclassifyd | BionicFuncId::Fpclassifyf => {
+                let class = if matches!(func_id, BionicFuncId::Fpclassifyd) {
+                    let x = f64::from_bits((cpu.reg(Reg::R0) as u64) | ((cpu.reg(Reg::R1) as u64) << 32));
+                    if x.is_nan() { 0x02 } else if x.is_infinite() { 0x01 } else if x == 0.0 { 0x10 } else if x.is_subnormal() { 0x08 } else { 0x04 }
+                } else {
+                    let x = f32::from_bits(cpu.reg(Reg::R0));
+                    if x.is_nan() { 0x02 } else if x.is_infinite() { 0x01 } else if x == 0.0 { 0x10 } else if x.is_subnormal() { 0x08 } else { 0x04 }
+                };
+                cpu.set_reg(Reg::R0, class);
             }
-            BionicFuncId::MathClassify => {
-                cpu.set_reg(Reg::R0, 0);
+            BionicFuncId::Isinf => {
+                let x = f64::from_bits((cpu.reg(Reg::R0) as u64) | ((cpu.reg(Reg::R1) as u64) << 32));
+                let res: i32 = if x.is_infinite() { if x.is_sign_positive() { 1 } else { -1 } } else { 0 };
+                cpu.set_reg(Reg::R0, res as u32);
+            }
+            BionicFuncId::Isinff => {
+                let x = f32::from_bits(cpu.reg(Reg::R0));
+                let res: i32 = if x.is_infinite() { if x.is_sign_positive() { 1 } else { -1 } } else { 0 };
+                cpu.set_reg(Reg::R0, res as u32);
+            }
+            BionicFuncId::Isnan => {
+                let x = f64::from_bits((cpu.reg(Reg::R0) as u64) | ((cpu.reg(Reg::R1) as u64) << 32));
+                cpu.set_reg(Reg::R0, u32::from(x.is_nan()));
+            }
+            BionicFuncId::Isnanf => {
+                let x = f32::from_bits(cpu.reg(Reg::R0));
+                cpu.set_reg(Reg::R0, u32::from(x.is_nan()));
+            }
+            BionicFuncId::Rint => {
+                let x_bits = (cpu.reg(Reg::R0) as u64) | ((cpu.reg(Reg::R1) as u64) << 32);
+                let x = cpu.sanitize_f64(f64::from_bits(x_bits), true);
+                let res = cpu.sanitize_f64(x.round_ties_even(), false);
+                let res_bits = res.to_bits();
+                cpu.set_reg(Reg::R0, res_bits as u32);
+                cpu.set_reg(Reg::R1, (res_bits >> 32) as u32);
+                cpu.set_d_reg(0, res);
+            }
+            BionicFuncId::Rintf => {
+                let x = cpu.sanitize_f32(f32::from_bits(cpu.reg(Reg::R0)), true);
+                let res = cpu.sanitize_f32(x.round_ties_even(), false);
+                cpu.set_reg(Reg::R0, res.to_bits());
+                cpu.set_s_reg(0, res);
+            }
+            BionicFuncId::Fmaxf => {
+                let x = cpu.sanitize_f32(f32::from_bits(cpu.reg(Reg::R0)), true);
+                let y = cpu.sanitize_f32(f32::from_bits(cpu.reg(Reg::R1)), true);
+                let res = cpu.sanitize_f32(x.max(y), false);
+                cpu.set_reg(Reg::R0, res.to_bits());
+                cpu.set_s_reg(0, res);
+            }
+            BionicFuncId::Fmax => {
+                let x = cpu.sanitize_f64(f64::from_bits((cpu.reg(Reg::R0) as u64) | ((cpu.reg(Reg::R1) as u64) << 32)), true);
+                let y = cpu.sanitize_f64(f64::from_bits((cpu.reg(Reg::R2) as u64) | ((cpu.reg(Reg::R3) as u64) << 32)), true);
+                let res = cpu.sanitize_f64(x.max(y), false);
+                let res_bits = res.to_bits();
+                cpu.set_reg(Reg::R0, res_bits as u32);
+                cpu.set_reg(Reg::R1, (res_bits >> 32) as u32);
+                cpu.set_d_reg(0, res);
+            }
+            BionicFuncId::Frexp => {
+                let x_bits = (cpu.reg(Reg::R0) as u64) | ((cpu.reg(Reg::R1) as u64) << 32);
+                let exp_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                let x = f64::from_bits(x_bits);
+                let (mantissa, exp) = if x == 0.0 || !x.is_finite() {
+                    (x, 0i32)
+                } else {
+                    let (scaled, shift) = if x.is_subnormal() {
+                        (x * ((1u64 << 54) as f64), 54i32)
+                    } else {
+                        (x, 0i32)
+                    };
+                    let s_bits = scaled.to_bits();
+                    let e_bits = ((s_bits >> 52) & 0x7FF) as i32;
+                    let m_bits = (s_bits & 0x800F_FFFF_FFFF_FFFF) | (1022u64 << 52);
+                    (f64::from_bits(m_bits), e_bits - 1022 - shift)
+                };
+                if exp_ptr.as_u32() != 0 {
+                    mem.write_u32(exp_ptr, exp as u32)?;
+                }
+                let m_clean = cpu.sanitize_f64(mantissa, false);
+                let m_bits = m_clean.to_bits();
+                cpu.set_reg(Reg::R0, m_bits as u32);
+                cpu.set_reg(Reg::R1, (m_bits >> 32) as u32);
+                cpu.set_d_reg(0, m_clean);
+            }
+            BionicFuncId::Modf => {
+                let x_bits = (cpu.reg(Reg::R0) as u64) | ((cpu.reg(Reg::R1) as u64) << 32);
+                let iptr = GuestAddr::new(cpu.reg(Reg::R2));
+                let x = f64::from_bits(x_bits);
+                let (int_part, frac_part) = if x.is_nan() {
+                    (x, x)
+                } else if x.is_infinite() {
+                    (x, 0.0_f64.copysign(x))
+                } else {
+                    let t = x.trunc();
+                    (t, (x - t).copysign(x))
+                };
+                if iptr.as_u32() != 0 {
+                    let ib = int_part.to_bits();
+                    mem.write_u32(iptr, ib as u32)?;
+                    mem.write_u32(iptr.add(4), (ib >> 32) as u32)?;
+                }
+                let f_clean = cpu.sanitize_f64(frac_part, false);
+                let f_bits = f_clean.to_bits();
+                cpu.set_reg(Reg::R0, f_bits as u32);
+                cpu.set_reg(Reg::R1, (f_bits >> 32) as u32);
+                cpu.set_d_reg(0, f_clean);
             }
             BionicFuncId::WideCharStub => {
                 cpu.set_reg(Reg::R0, cpu.reg(Reg::R0));
@@ -14198,8 +16383,159 @@ impl BionicBridge {
             BionicFuncId::Fdopen => {
                 cpu.set_reg(Reg::R0, self.stub_base.add(0x4080).as_u32());
             }
-            BionicFuncId::GzStub => {
-                cpu.set_reg(Reg::R0, 0);
+            BionicFuncId::Gethostname => {
+                let name_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                let len = cpu.reg(Reg::R1) as usize;
+                let host = b"walzer32-device";
+                if name_ptr.as_u32() == 0 || len == 0 {
+                    self.write_errno(mem, 22);
+                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                } else if len <= host.len() {
+                    mem.write_bytes(name_ptr, &host[..len - 1])?;
+                    mem.write_u8(name_ptr.add((len - 1) as u32), 0)?;
+                    self.write_errno(mem, 36); // ENAMETOOLONG
+                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                } else {
+                    mem.write_bytes(name_ptr, host)?;
+                    mem.write_u8(name_ptr.add(host.len() as u32), 0)?;
+                    cpu.set_reg(Reg::R0, 0);
+                }
+            }
+            BionicFuncId::Gethostbyaddr => {
+                let addr_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                let len = cpu.reg(Reg::R1);
+                let addr_type = cpu.reg(Reg::R2) as i32;
+                if addr_ptr.as_u32() != 0 && len == 4 && addr_type == AF_INET {
+                    let mut ip = [0u8; 4];
+                    mem.read_bytes(addr_ptr, &mut ip)?;
+                    let ip_str = Ipv4Addr::from(ip).to_string();
+                    let name = if ip == [127, 0, 0, 1] { "localhost" } else { ip_str.as_str() };
+                    let hptr = self.write_guest_hostent(mem, name, ip)?;
+                    cpu.set_reg(Reg::R0, hptr);
+                } else {
+                    cpu.set_reg(Reg::R0, 0);
+                }
+            }
+            BionicFuncId::Gzopen => {
+                let path_ptr = GuestAddr::new(cpu.reg(Reg::R0));
+                let mut handle_out = 0u32;
+                if path_ptr.as_u32() != 0 {
+                    if let Ok(path) = Self::read_c_string(mem, path_ptr) {
+                        if let Some(raw) = self.read_vfs_or_host_file(&path) {
+                            if let Ok(gz) = crate::bionic_zlib::GzStream::from_raw_bytes(raw) {
+                                let handle = self.next_gz_handle;
+                                self.next_gz_handle = self.next_gz_handle.wrapping_add(0x10);
+                                if self.next_gz_handle == 0 {
+                                    self.next_gz_handle = 0x7A00_0000;
+                                }
+                                self.gz_streams.insert(handle, gz);
+                                handle_out = handle;
+                            }
+                        }
+                    }
+                }
+                cpu.set_reg(Reg::R0, handle_out);
+            }
+            BionicFuncId::Gzread => {
+                let handle = cpu.reg(Reg::R0);
+                let buf_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let len = cpu.reg(Reg::R2) as usize;
+                let res = if buf_ptr.as_u32() == 0 {
+                    -1i32
+                } else if let Some(gz) = self.gz_streams.get_mut(&handle) {
+                    let data = gz.read(len.min(64 * 1024 * 1024)).to_vec();
+                    if !data.is_empty() {
+                        mem.write_bytes(buf_ptr, &data)?;
+                    }
+                    data.len() as i32
+                } else {
+                    -1i32
+                };
+                cpu.set_reg(Reg::R0, res as u32);
+            }
+            BionicFuncId::Gzgets => {
+                let handle = cpu.reg(Reg::R0);
+                let buf_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let len = cpu.reg(Reg::R2) as i32;
+                let out_ptr = if buf_ptr.as_u32() == 0 || len <= 0 {
+                    0u32
+                } else if let Some(gz) = self.gz_streams.get_mut(&handle) {
+                    if gz.pos >= gz.data.len() {
+                        gz.eof = true;
+                        0u32
+                    } else {
+                        let max_chars = (len as usize).saturating_sub(1);
+                        let rem = &gz.data[gz.pos..];
+                        let take = rem
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map(|idx| (idx + 1).min(max_chars))
+                            .unwrap_or_else(|| rem.len().min(max_chars));
+                        let mut line = rem[..take].to_vec();
+                        gz.pos += take;
+                        line.push(0);
+                        mem.write_bytes(buf_ptr, &line)?;
+                        buf_ptr.as_u32()
+                    }
+                } else {
+                    0u32
+                };
+                cpu.set_reg(Reg::R0, out_ptr);
+            }
+            BionicFuncId::Gzeof => {
+                let handle = cpu.reg(Reg::R0);
+                let is_eof = self
+                    .gz_streams
+                    .get(&handle)
+                    .map(|g| g.eof || g.pos >= g.data.len())
+                    .unwrap_or(true);
+                cpu.set_reg(Reg::R0, u32::from(is_eof));
+            }
+            BionicFuncId::Gzseek => {
+                let handle = cpu.reg(Reg::R0);
+                let offset = cpu.reg(Reg::R1) as i32 as isize;
+                let whence = cpu.reg(Reg::R2) as i32;
+                let out_pos = if let Some(gz) = self.gz_streams.get_mut(&handle) {
+                    let base = match whence {
+                        0 => 0isize,                 // SEEK_SET
+                        1 => gz.pos as isize,        // SEEK_CUR
+                        2 => gz.data.len() as isize, // SEEK_END
+                        _ => -1isize,
+                    };
+                    if base < 0 {
+                        -1i32
+                    } else {
+                        let target = base + offset;
+                        if target < 0 {
+                            -1i32
+                        } else {
+                            gz.pos = (target as usize).min(gz.data.len());
+                            gz.eof = false;
+                            gz.pos as i32
+                        }
+                    }
+                } else {
+                    -1i32
+                };
+                cpu.set_reg(Reg::R0, out_pos as u32);
+            }
+            BionicFuncId::Gztell => {
+                let handle = cpu.reg(Reg::R0);
+                let pos = self
+                    .gz_streams
+                    .get(&handle)
+                    .map(|g| g.pos as i32)
+                    .unwrap_or(-1);
+                cpu.set_reg(Reg::R0, pos as u32);
+            }
+            BionicFuncId::Gzclose => {
+                let handle = cpu.reg(Reg::R0);
+                let code = if self.gz_streams.remove(&handle).is_some() {
+                    crate::bionic_zlib::Z_OK
+                } else {
+                    crate::bionic_zlib::Z_STREAM_ERROR
+                };
+                cpu.set_reg(Reg::R0, code as u32);
             }
         }
 
@@ -14462,7 +16798,7 @@ impl BionicBridge {
         }
     }
 
-    fn read_c_string(mem: &(impl Memory + ?Sized), addr: GuestAddr) -> Result<String, MemoryError> {
+    fn read_c_string_bytes(mem: &(impl Memory + ?Sized), addr: GuestAddr) -> Result<Vec<u8>, MemoryError> {
         let mut bytes = Vec::new();
         let mut cur = addr;
         loop {
@@ -14473,8 +16809,395 @@ impl BionicBridge {
             bytes.push(b);
             cur = cur.add(1);
         }
+        Ok(bytes)
+    }
+
+    fn read_c_string(mem: &(impl Memory + ?Sized), addr: GuestAddr) -> Result<String, MemoryError> {
+        let bytes = Self::read_c_string_bytes(mem, addr)?;
         Ok(String::from_utf8_lossy(&bytes).to_string())
     }
+
+    fn read_stream_byte(&mut self, stream: u32) -> Option<u8> {
+        if let Some((bytes, pos)) = self.vfs_file_streams.get_mut(&stream) {
+            if *pos < bytes.len() {
+                let b = bytes[*pos];
+                *pos += 1;
+                return Some(b);
+            }
+            return None;
+        }
+        if let Some(file) = self.host_file_streams.get_mut(&stream) {
+            use std::io::Read;
+            let mut buf = [0u8; 1];
+            if let Ok(1) = file.read(&mut buf) {
+                return Some(buf[0]);
+            }
+        }
+        None
+    }
+
+    fn scanf_stream(
+        &mut self,
+        stream: u32,
+        fmt: &[u8],
+        reg_args: &[u32],
+        extra_sp: GuestAddr,
+        mem: &mut (impl Memory + ?Sized),
+    ) -> Result<i32, MemoryError> {
+        if let Some((bytes, pos)) = self.vfs_file_streams.get(&stream).cloned() {
+            let end = bytes.len().min(pos + 65536);
+            let (matched, consumed) = scanf_c_bytes_args(&bytes[pos..end], fmt, reg_args, extra_sp, mem)?;
+            if let Some((_, cur_pos)) = self.vfs_file_streams.get_mut(&stream) {
+                *cur_pos = pos + consumed;
+            }
+            return Ok(matched);
+        }
+        if let Some(file) = self.host_file_streams.get_mut(&stream) {
+            use std::io::{Read, Seek, SeekFrom};
+            let start_pos = file.stream_position().ok();
+            let mut buf = Vec::new();
+            let _ = Read::by_ref(file).take(65536).read_to_end(&mut buf);
+            let (matched, consumed) = scanf_c_bytes_args(&buf, fmt, reg_args, extra_sp, mem)?;
+            if let Some(sp_off) = start_pos {
+                let _ = file.seek(SeekFrom::Start(sp_off + consumed as u64));
+            } else if consumed < buf.len() {
+                let back = -((buf.len() - consumed) as i64);
+                let _ = file.seek(SeekFrom::Current(back));
+            }
+            return Ok(matched);
+        }
+        Ok(-1)
+    }
+}
+
+fn next_c_va_u32(
+    args: &[u32],
+    extra_sp: GuestAddr,
+    mem: &(impl Memory + ?Sized),
+    idx: &mut usize,
+) -> Result<u32, MemoryError> {
+    let val = if *idx < args.len() {
+        args[*idx]
+    } else {
+        let offset = (*idx - args.len()) as u32 * 4;
+        mem.read_u32(extra_sp.add(offset))?
+    };
+    *idx += 1;
+    Ok(val)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ScanfLength {
+    Default,
+    Char,
+    Short,
+    Long,
+    LongLong,
+    LongDouble,
+}
+
+fn parse_scanset(fmt: &[u8], start: usize) -> Option<([bool; 256], usize)> {
+    let mut i = start;
+    if i >= fmt.len() {
+        return None;
+    }
+    let negate = if fmt[i] == b'^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let mut table = [false; 256];
+    let first_idx = i;
+    while i < fmt.len() {
+        if fmt[i] == b']' && i > first_idx {
+            if negate {
+                for slot in table.iter_mut() {
+                    *slot = !*slot;
+                }
+            }
+            return Some((table, i + 1));
+        }
+        if i + 2 < fmt.len() && fmt[i + 1] == b'-' && fmt[i + 2] != b']' && fmt[i] <= fmt[i + 2] {
+            for b in fmt[i]..=fmt[i + 2] {
+                table[b as usize] = true;
+            }
+            i += 3;
+        } else {
+            table[fmt[i] as usize] = true;
+            i += 1;
+        }
+    }
+    None
+}
+
+fn write_scanf_int(
+    mem: &mut (impl Memory + ?Sized),
+    ptr: GuestAddr,
+    len_mod: ScanfLength,
+    val_u64: u64,
+) -> Result<(), MemoryError> {
+    if ptr.as_u32() == 0 {
+        return Ok(());
+    }
+    match len_mod {
+        ScanfLength::Char => mem.write_u8(ptr, val_u64 as u8),
+        ScanfLength::Short => mem.write_bytes(ptr, &(val_u64 as u16).to_le_bytes()),
+        ScanfLength::LongLong => mem.write_bytes(ptr, &val_u64.to_le_bytes()),
+        ScanfLength::Default | ScanfLength::Long | ScanfLength::LongDouble => {
+            mem.write_u32(ptr, val_u64 as u32)
+        }
+    }
+}
+
+fn scanf_c_bytes_args(
+    input: &[u8],
+    fmt: &[u8],
+    reg_args: &[u32],
+    extra_sp: GuestAddr,
+    mem: &mut (impl Memory + ?Sized),
+) -> Result<(i32, usize), MemoryError> {
+    let mut ipos = 0usize;
+    let mut fpos = 0usize;
+    let mut arg_idx = 0usize;
+    let mut assigned = 0i32;
+
+    while fpos < fmt.len() {
+        if fmt[fpos].is_ascii_whitespace() {
+            while fpos < fmt.len() && fmt[fpos].is_ascii_whitespace() {
+                fpos += 1;
+            }
+            while ipos < input.len() && input[ipos].is_ascii_whitespace() {
+                ipos += 1;
+            }
+            continue;
+        }
+        if fmt[fpos] != b'%' {
+            if ipos >= input.len() {
+                return Ok((if assigned == 0 { -1 } else { assigned }, ipos));
+            }
+            if input[ipos] != fmt[fpos] {
+                return Ok((assigned, ipos));
+            }
+            ipos += 1;
+            fpos += 1;
+            continue;
+        }
+
+        fpos += 1;
+        if fpos >= fmt.len() {
+            break;
+        }
+        if fmt[fpos] == b'%' {
+            if ipos >= input.len() {
+                return Ok((if assigned == 0 { -1 } else { assigned }, ipos));
+            }
+            if input[ipos] != b'%' {
+                return Ok((assigned, ipos));
+            }
+            ipos += 1;
+            fpos += 1;
+            continue;
+        }
+
+        let suppress = if fmt[fpos] == b'*' {
+            fpos += 1;
+            true
+        } else {
+            false
+        };
+
+        let mut width: Option<usize> = None;
+        while fpos < fmt.len() && fmt[fpos].is_ascii_digit() {
+            let d = (fmt[fpos] - b'0') as usize;
+            width = Some(width.unwrap_or(0).saturating_mul(10).saturating_add(d));
+            fpos += 1;
+        }
+
+        let len_mod = if fpos + 1 < fmt.len() && &fmt[fpos..fpos + 2] == b"hh" {
+            fpos += 2;
+            ScanfLength::Char
+        } else if fpos + 1 < fmt.len() && &fmt[fpos..fpos + 2] == b"ll" {
+            fpos += 2;
+            ScanfLength::LongLong
+        } else if fpos < fmt.len() {
+            match fmt[fpos] {
+                b'h' => {
+                    fpos += 1;
+                    ScanfLength::Short
+                }
+                b'l' | b'z' | b't' => {
+                    fpos += 1;
+                    ScanfLength::Long
+                }
+                b'j' | b'q' => {
+                    fpos += 1;
+                    ScanfLength::LongLong
+                }
+                b'L' => {
+                    fpos += 1;
+                    ScanfLength::LongDouble
+                }
+                _ => ScanfLength::Default,
+            }
+        } else {
+            ScanfLength::Default
+        };
+
+        if fpos >= fmt.len() {
+            break;
+        }
+        let spec = fmt[fpos];
+        fpos += 1;
+
+        if spec != b'c' && spec != b'[' && spec != b'n' {
+            while ipos < input.len() && input[ipos].is_ascii_whitespace() {
+                ipos += 1;
+            }
+        }
+        if spec != b'n' && ipos >= input.len() {
+            return Ok((if assigned == 0 { -1 } else { assigned }, ipos));
+        }
+
+        match spec {
+            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p' => {
+                if width == Some(0) {
+                    return Ok((assigned, ipos));
+                }
+                let base = match spec {
+                    b'd' | b'u' => 10,
+                    b'i' => 0,
+                    b'o' => 8,
+                    _ => 16,
+                };
+                let Some((mag, is_neg, overflow, consumed)) =
+                    parse_c_int_bytes(&input[ipos..], base, width)
+                else {
+                    return Ok((assigned, ipos));
+                };
+                ipos += consumed;
+                if !suppress {
+                    let ptr = GuestAddr::new(next_c_va_u32(reg_args, extra_sp, mem, &mut arg_idx)?);
+                    let val_u64 = match (spec, len_mod) {
+                        (b'd' | b'i', ScanfLength::LongLong) => {
+                            c_int_to_i64(mag, is_neg, overflow) as u64
+                        }
+                        (b'd' | b'i', _) => c_int_to_i32(mag, is_neg, overflow) as i64 as u64,
+                        (_, ScanfLength::LongLong) if spec != b'p' => {
+                            c_int_to_u64(mag, is_neg, overflow)
+                        }
+                        _ => c_int_to_u32(mag, is_neg, overflow) as u64,
+                    };
+                    write_scanf_int(mem, ptr, if spec == b'p' { ScanfLength::Default } else { len_mod }, val_u64)?;
+                    assigned += 1;
+                }
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                if width == Some(0) {
+                    return Ok((assigned, ipos));
+                }
+                let max_end = width.map_or(input.len(), |w| input.len().min(ipos.saturating_add(w)));
+                let slice = &input[ipos..max_end];
+                let ascii_len = slice
+                    .iter()
+                    .take_while(|b| b.is_ascii() && !b.is_ascii_whitespace())
+                    .count();
+                let ascii_str = std::str::from_utf8(&slice[..ascii_len]).unwrap_or("");
+                let (val, consumed) = parse_f64_prefix(ascii_str);
+                if consumed == 0 {
+                    return Ok((assigned, ipos));
+                }
+                ipos += consumed;
+                if !suppress {
+                    let ptr = GuestAddr::new(next_c_va_u32(reg_args, extra_sp, mem, &mut arg_idx)?);
+                    if ptr.as_u32() != 0 {
+                        match len_mod {
+                            ScanfLength::Long | ScanfLength::LongLong | ScanfLength::LongDouble => {
+                                mem.write_bytes(ptr, &val.to_le_bytes())?;
+                            }
+                            _ => {
+                                mem.write_u32(ptr, (val as f32).to_bits())?;
+                            }
+                        }
+                    }
+                    assigned += 1;
+                }
+            }
+            b's' => {
+                if width == Some(0) {
+                    return Ok((assigned, ipos));
+                }
+                let max_end = width.map_or(input.len(), |w| input.len().min(ipos.saturating_add(w)));
+                let start = ipos;
+                while ipos < max_end && !input[ipos].is_ascii_whitespace() {
+                    ipos += 1;
+                }
+                if ipos == start {
+                    return Ok((assigned, ipos));
+                }
+                if !suppress {
+                    let ptr = GuestAddr::new(next_c_va_u32(reg_args, extra_sp, mem, &mut arg_idx)?);
+                    if ptr.as_u32() != 0 {
+                        mem.write_bytes(ptr, &input[start..ipos])?;
+                        mem.write_u8(ptr.add((ipos - start) as u32), 0)?;
+                    }
+                    assigned += 1;
+                }
+            }
+            b'c' => {
+                let count = width.unwrap_or(1);
+                if count == 0 {
+                    return Ok((assigned, ipos));
+                }
+                if ipos.saturating_add(count) > input.len() {
+                    return Ok((if assigned == 0 { -1 } else { assigned }, ipos));
+                }
+                let start = ipos;
+                ipos += count;
+                if !suppress {
+                    let ptr = GuestAddr::new(next_c_va_u32(reg_args, extra_sp, mem, &mut arg_idx)?);
+                    if ptr.as_u32() != 0 {
+                        mem.write_bytes(ptr, &input[start..ipos])?;
+                    }
+                    assigned += 1;
+                }
+            }
+            b'[' => {
+                let Some((table, next_fpos)) = parse_scanset(fmt, fpos) else {
+                    return Ok((assigned, ipos));
+                };
+                fpos = next_fpos;
+                if width == Some(0) {
+                    return Ok((assigned, ipos));
+                }
+                let max_end = width.map_or(input.len(), |w| input.len().min(ipos.saturating_add(w)));
+                let start = ipos;
+                while ipos < max_end && table[input[ipos] as usize] {
+                    ipos += 1;
+                }
+                if ipos == start {
+                    return Ok((assigned, ipos));
+                }
+                if !suppress {
+                    let ptr = GuestAddr::new(next_c_va_u32(reg_args, extra_sp, mem, &mut arg_idx)?);
+                    if ptr.as_u32() != 0 {
+                        mem.write_bytes(ptr, &input[start..ipos])?;
+                        mem.write_u8(ptr.add((ipos - start) as u32), 0)?;
+                    }
+                    assigned += 1;
+                }
+            }
+            b'n' => {
+                if !suppress {
+                    let ptr = GuestAddr::new(next_c_va_u32(reg_args, extra_sp, mem, &mut arg_idx)?);
+                    write_scanf_int(mem, ptr, len_mod, ipos as u64)?;
+                }
+            }
+            _ => return Ok((assigned, ipos)),
+        }
+    }
+
+    Ok((assigned, ipos))
 }
 
 impl SymbolResolver for BionicBridge {
@@ -14497,77 +17220,343 @@ fn format_c_string_args(
     let mut arg_idx = 0usize;
 
     let next_arg = |idx: &mut usize| -> Result<u32, MemoryError> {
-        let val = if *idx < args.len() {
-            args[*idx]
+        next_c_va_u32(args, extra_sp, mem, idx)
+    };
+
+    let next_arg64 = |idx: &mut usize| -> Result<u64, MemoryError> {
+        let is_aligned = if *idx < args.len() {
+            ((4 - args.len()) + *idx) % 2 == 0
         } else {
-            let offset = (*idx - args.len()) as u32 * 4;
-            mem.read_u32(extra_sp.add(offset))?
+            let byte_off = (*idx - args.len()) as u32 * 4;
+            extra_sp.as_u32().wrapping_add(byte_off) & 7 == 0
         };
-        *idx += 1;
-        Ok(val)
+        if !is_aligned {
+            *idx += 1;
+        }
+        let lo = next_arg(idx)? as u64;
+        let hi = next_arg(idx)? as u64;
+        Ok(lo | (hi << 32))
     };
 
     while let Some(ch) = chars.next() {
-        if ch == '%' {
-            match chars.next() {
-                Some('%') => out.push('%'),
-                Some('s') => {
-                    let addr = GuestAddr::new(next_arg(&mut arg_idx)?);
-                    let s = BionicBridge::read_c_string(mem, addr)?;
-                    out.push_str(&s);
-                }
-                Some('d') | Some('i') => {
-                    let val = next_arg(&mut arg_idx)? as i32;
-                    out.push_str(&val.to_string());
-                }
-                Some('u') => {
-                    let val = next_arg(&mut arg_idx)?;
-                    out.push_str(&val.to_string());
-                }
-                Some('x') => {
-                    let val = next_arg(&mut arg_idx)?;
-                    out.push_str(&format!("{:x}", val));
-                }
-                Some('X') => {
-                    let val = next_arg(&mut arg_idx)?;
-                    out.push_str(&format!("{:X}", val));
-                }
-                Some('p') => {
-                    let val = next_arg(&mut arg_idx)?;
-                    out.push_str(&format!("0x{:08x}", val));
-                }
-                Some('c') => {
-                    let val = (next_arg(&mut arg_idx)? & 0xFF) as u8;
-                    out.push(val as char);
-                }
-                Some(other) => {
-                    out.push('%');
-                    out.push(other);
-                }
-                None => out.push('%'),
-            }
-        } else {
+        if ch != '%' {
             out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            out.push('%');
+            continue;
+        }
+
+        // Parse optional flags.
+        let mut left_align = false;
+        let mut zero_pad = false;
+        let mut alt_form = false;
+        let mut plus_sign = false;
+        let mut space_sign = false;
+        while let Some(&f) = chars.peek() {
+            match f {
+                '-' => left_align = true,
+                '0' => zero_pad = true,
+                '#' => alt_form = true,
+                '+' => plus_sign = true,
+                ' ' => space_sign = true,
+                '\'' => {}
+                _ => break,
+            }
+            chars.next();
+        }
+        if left_align {
+            zero_pad = false;
+        }
+
+        // Parse optional width.
+        let mut width: Option<usize> = None;
+        if chars.peek() == Some(&'*') {
+            chars.next();
+            let w = next_arg(&mut arg_idx)? as i32;
+            if w < 0 {
+                left_align = true;
+                zero_pad = false;
+            }
+            width = Some(w.unsigned_abs() as usize);
+        } else {
+            let mut w = 0usize;
+            let mut has_w = false;
+            while let Some(&d) = chars.peek() {
+                if let Some(dig) = d.to_digit(10) {
+                    has_w = true;
+                    w = w.saturating_mul(10).saturating_add(dig as usize);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if has_w {
+                width = Some(w);
+            }
+        }
+
+        // Parse optional precision.
+        let mut precision: Option<usize> = None;
+        if chars.peek() == Some(&'.') {
+            chars.next();
+            if chars.peek() == Some(&'*') {
+                chars.next();
+                let p = next_arg(&mut arg_idx)? as i32;
+                if p >= 0 {
+                    precision = Some(p as usize);
+                }
+            } else {
+                let mut p = 0usize;
+                while let Some(&d) = chars.peek() {
+                    if let Some(dig) = d.to_digit(10) {
+                        p = p.saturating_mul(10).saturating_add(dig as usize);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                precision = Some(p);
+            }
+        }
+
+        // Parse optional length modifier (`ll` / `j` consume 64-bit variadics).
+        let mut is_64 = false;
+        let mut is_short = false;
+        let mut is_char = false;
+        match chars.peek() {
+            Some('l') => {
+                chars.next();
+                if chars.peek() == Some(&'l') {
+                    chars.next();
+                    is_64 = true;
+                }
+            }
+            Some('h') => {
+                chars.next();
+                if chars.peek() == Some(&'h') {
+                    chars.next();
+                    is_char = true;
+                } else {
+                    is_short = true;
+                }
+            }
+            Some('j') | Some('q') => {
+                chars.next();
+                is_64 = true;
+            }
+            Some('z') | Some('t') | Some('L') => {
+                chars.next();
+            }
+            _ => {}
+        }
+
+        let push_padded = |dst: &mut String, piece: &str| {
+            let w = width.unwrap_or(0);
+            if piece.len() >= w {
+                dst.push_str(piece);
+                return;
+            }
+            let pad_len = w - piece.len();
+            if left_align {
+                dst.push_str(piece);
+                for _ in 0..pad_len {
+                    dst.push(' ');
+                }
+            } else if zero_pad && (piece.starts_with('-') || piece.starts_with('+') || piece.starts_with(' ')) {
+                let mut piece_chars = piece.chars();
+                if let Some(sign_ch) = piece_chars.next() {
+                    dst.push(sign_ch);
+                    for _ in 0..pad_len {
+                        dst.push('0');
+                    }
+                    dst.push_str(piece_chars.as_str());
+                }
+            } else {
+                let pad_ch = if zero_pad { '0' } else { ' ' };
+                for _ in 0..pad_len {
+                    dst.push(pad_ch);
+                }
+                dst.push_str(piece);
+            }
+        };
+
+        match chars.next() {
+            Some('s') => {
+                let addr_u32 = next_arg(&mut arg_idx)?;
+                let raw = if addr_u32 == 0 {
+                    "(null)".to_string()
+                } else if let Some(max_bytes) = precision {
+                    let mut bytes = Vec::with_capacity(max_bytes.min(256));
+                    let base = GuestAddr::new(addr_u32);
+                    for off in 0..max_bytes {
+                        let b = mem.read_u8(base.add(off as u32))?;
+                        if b == 0 {
+                            break;
+                        }
+                        bytes.push(b);
+                    }
+                    String::from_utf8_lossy(&bytes).to_string()
+                } else {
+                    BionicBridge::read_c_string(mem, GuestAddr::new(addr_u32))?
+                };
+                let slice = if let Some(p) = precision {
+                    raw.get(..p.min(raw.len())).unwrap_or(&raw)
+                } else {
+                    &raw
+                };
+                push_padded(&mut out, slice);
+            }
+            Some('d') | Some('i') => {
+                let val: i64 = if is_64 {
+                    next_arg64(&mut arg_idx)? as i64
+                } else {
+                    let raw = next_arg(&mut arg_idx)?;
+                    if is_char {
+                        raw as i8 as i64
+                    } else if is_short {
+                        raw as i16 as i64
+                    } else {
+                        raw as i32 as i64
+                    }
+                };
+                let mut piece = if val >= 0 {
+                    if plus_sign {
+                        format!("+{}", val)
+                    } else if space_sign {
+                        format!(" {}", val)
+                    } else {
+                        val.to_string()
+                    }
+                } else {
+                    val.to_string()
+                };
+                if let Some(p) = precision {
+                    if p == 0 && val == 0 {
+                        piece.clear();
+                    }
+                }
+                push_padded(&mut out, &piece);
+            }
+            Some(spec @ ('u' | 'x' | 'X' | 'o')) => {
+                let val: u64 = if is_64 {
+                    next_arg64(&mut arg_idx)?
+                } else {
+                    let raw = next_arg(&mut arg_idx)?;
+                    if is_char {
+                        (raw & 0xFF) as u64
+                    } else if is_short {
+                        (raw & 0xFFFF) as u64
+                    } else {
+                        raw as u64
+                    }
+                };
+                let mut piece = match spec {
+                    'u' => val.to_string(),
+                    'x' => {
+                        if alt_form && val != 0 {
+                            format!("0x{:x}", val)
+                        } else {
+                            format!("{:x}", val)
+                        }
+                    }
+                    'X' => {
+                        if alt_form && val != 0 {
+                            format!("0X{:X}", val)
+                        } else {
+                            format!("{:X}", val)
+                        }
+                    }
+                    'o' => {
+                        if alt_form && val != 0 {
+                            format!("0{:o}", val)
+                        } else {
+                            format!("{:o}", val)
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(p) = precision {
+                    if p == 0 && val == 0 {
+                        piece.clear();
+                    }
+                }
+                push_padded(&mut out, &piece);
+            }
+            Some(spec @ ('f' | 'F' | 'e' | 'E' | 'g' | 'G')) => {
+                let val = f64::from_bits(next_arg64(&mut arg_idx)?);
+                let prec = precision.unwrap_or(6);
+                let piece = match spec {
+                    'f' | 'F' => format!("{:.prec$}", val, prec = prec),
+                    'e' => format!("{:.prec$e}", val, prec = prec),
+                    'E' => format!("{:.prec$E}", val, prec = prec),
+                    'g' | 'G' => format!("{}", val),
+                    _ => unreachable!(),
+                };
+                push_padded(&mut out, &piece);
+            }
+            Some('p') => {
+                let val = next_arg(&mut arg_idx)?;
+                let piece = if val == 0 {
+                    "(nil)".to_string()
+                } else {
+                    format!("0x{:08x}", val)
+                };
+                push_padded(&mut out, &piece);
+            }
+            Some('c') => {
+                let val = (next_arg(&mut arg_idx)? & 0xFF) as u8;
+                out.push(val as char);
+            }
+            Some('n') => {
+                let _ = next_arg(&mut arg_idx)?;
+            }
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
         }
     }
     Ok(out)
 }
 
-fn parse_strtol(s: &str, base: u32) -> (i32, usize) {
-    let s_bytes = s.as_bytes();
-    if s_bytes.is_empty() {
-        return (0, 0);
+fn parse_c_int_bytes(
+    bytes: &[u8],
+    base: u32,
+    max_bytes: Option<usize>,
+) -> Option<(u64, bool, bool, usize)> {
+    let limit = max_bytes.unwrap_or(bytes.len()).min(bytes.len());
+    if limit == 0 || (base != 0 && !(2..=36).contains(&base)) {
+        return None;
     }
-    let (is_neg, start_idx) = match s_bytes[0] {
-        b'-' => (true, 1),
-        b'+' => (false, 1),
-        _ => (false, 0),
+    let mut i = 0usize;
+    let is_neg = match bytes[i] {
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'+' => {
+            i += 1;
+            false
+        }
+        _ => false,
     };
-    let remaining = &s[start_idx..];
-    let radix = if base == 0 {
-        if remaining.starts_with("0x") || remaining.starts_with("0X") {
-            16
-        } else if remaining.starts_with('0') && remaining.len() > 1 {
+    if i >= limit {
+        return None;
+    }
+    let has_0x = (base == 0 || base == 16)
+        && i + 2 < limit
+        && bytes[i] == b'0'
+        && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+        && (bytes[i + 2] as char).is_digit(16);
+    let radix = if has_0x {
+        i += 2;
+        16
+    } else if base == 0 {
+        if bytes[i] == b'0' {
             8
         } else {
             10
@@ -14575,29 +17564,101 @@ fn parse_strtol(s: &str, base: u32) -> (i32, usize) {
     } else {
         base
     };
-    let to_parse = if radix == 16 && (remaining.starts_with("0x") || remaining.starts_with("0X")) {
-        &remaining[2..]
-    } else {
-        remaining
-    };
-    let mut consumed = 0;
-    for ch in to_parse.chars() {
-        if ch.is_digit(radix) {
-            consumed += 1;
-        } else {
+
+    let digit_start = i;
+    let mut acc: u64 = 0;
+    let mut overflow = false;
+    while i < limit {
+        let Some(d) = (bytes[i] as char).to_digit(radix) else {
             break;
+        };
+        if !overflow {
+            match acc
+                .checked_mul(radix as u64)
+                .and_then(|v| v.checked_add(d as u64))
+            {
+                Some(next) => acc = next,
+                None => {
+                    acc = u64::MAX;
+                    overflow = true;
+                }
+            }
         }
+        i += 1;
     }
-    let full_consumed = (s.len() - to_parse.len()) + consumed;
-    let num_slice = &to_parse[..consumed];
-    let val = i64::from_str_radix(num_slice, radix).unwrap_or(0);
-    let final_val = if is_neg { -val } else { val };
-    (final_val as i32, full_consumed)
+    if i == digit_start {
+        return None;
+    }
+    Some((acc, is_neg, overflow, i))
 }
 
-fn parse_strtoul(s: &str, base: u32) -> (u32, usize) {
-    let (val, consumed) = parse_strtol(s, base);
-    (val as u32, consumed)
+fn c_int_to_i32(mag: u64, is_neg: bool, overflow: bool) -> i32 {
+    if is_neg {
+        if overflow || mag >= 0x8000_0000 {
+            i32::MIN
+        } else {
+            -(mag as i32)
+        }
+    } else if overflow || mag >= 0x8000_0000 {
+        i32::MAX
+    } else {
+        mag as i32
+    }
+}
+
+fn c_int_to_u32(mag: u64, is_neg: bool, overflow: bool) -> u32 {
+    if overflow || mag > u32::MAX as u64 {
+        u32::MAX
+    } else if is_neg {
+        (mag as u32).wrapping_neg()
+    } else {
+        mag as u32
+    }
+}
+
+fn c_int_to_i64(mag: u64, is_neg: bool, overflow: bool) -> i64 {
+    if is_neg {
+        if overflow || mag >= 0x8000_0000_0000_0000 {
+            i64::MIN
+        } else {
+            (mag as i64).wrapping_neg()
+        }
+    } else if overflow || mag >= 0x8000_0000_0000_0000 {
+        i64::MAX
+    } else {
+        mag as i64
+    }
+}
+
+fn c_int_to_u64(mag: u64, is_neg: bool, overflow: bool) -> u64 {
+    if overflow {
+        u64::MAX
+    } else if is_neg {
+        mag.wrapping_neg()
+    } else {
+        mag
+    }
+}
+
+fn eval_c_int_from_cstr(s: &str, base: u32, signed: bool, is_64: bool) -> (u32, Option<u32>, usize) {
+    let trimmed = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let ws_len = s.len() - trimmed.len();
+    let Some((mag, is_neg, overflow, consumed)) = parse_c_int_bytes(trimmed.as_bytes(), base, None) else {
+        return (0, if is_64 { Some(0) } else { None }, 0);
+    };
+    let total_consumed = ws_len + consumed;
+    match (signed, is_64) {
+        (true, false) => (c_int_to_i32(mag, is_neg, overflow) as u32, None, total_consumed),
+        (false, false) => (c_int_to_u32(mag, is_neg, overflow), None, total_consumed),
+        (true, true) => {
+            let v = c_int_to_i64(mag, is_neg, overflow) as u64;
+            (v as u32, Some((v >> 32) as u32), total_consumed)
+        }
+        (false, true) => {
+            let v = c_int_to_u64(mag, is_neg, overflow);
+            (v as u32, Some((v >> 32) as u32), total_consumed)
+        }
+    }
 }
 
 fn parse_f64_prefix(s: &str) -> (f64, usize) {
@@ -14662,20 +17723,22 @@ fn parse_f64_prefix(s: &str) -> (f64, usize) {
 
     while end > 0 {
         let slice = &s[..end];
-        if let Ok(val) = slice.parse::<f64>() {
-            return (val, end);
-        }
-        let norm = if slice.starts_with('.') {
-            format!("0{}", slice)
-        } else if slice.starts_with("+.") {
-            format!("+0{}", &slice[1..])
-        } else if slice.starts_with("-.") {
-            format!("-0{}", &slice[1..])
-        } else {
-            slice.to_string()
-        };
-        if let Ok(val) = norm.parse::<f64>() {
-            return (val, end);
+        if slice.bytes().any(|b| b.is_ascii_digit()) {
+            if let Ok(val) = slice.parse::<f64>() {
+                return (val, end);
+            }
+            let norm = if slice.starts_with('.') {
+                format!("0{}", slice)
+            } else if slice.starts_with("+.") {
+                format!("+0{}", &slice[1..])
+            } else if slice.starts_with("-.") {
+                format!("-0{}", &slice[1..])
+            } else {
+                slice.to_string()
+            };
+            if let Ok(val) = norm.parse::<f64>() {
+                return (val, end);
+            }
         }
         end -= 1;
     }
@@ -14816,4 +17879,239 @@ fn parse_strptime_simple(s: &str, fmt: &str, mem: &mut impl Memory, tm_ptr: Gues
         let _ = write_tm_struct(mem, tm_ptr, s, mi, h, md, mo, y, wd, yd, 0);
     }
     s_idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walzer32_core::FlatMemory;
+
+    #[test]
+    fn test_format_c_string_args_variadic_and_va_list() {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000_0000), 0x4000);
+        let write_cstr = |m: &mut FlatMemory, off: u32, s: &str| -> u32 {
+            let addr = 0x1000_0000 + off;
+            m.write_bytes(GuestAddr::new(addr), s.as_bytes()).unwrap();
+            m.write_u8(GuestAddr::new(addr + s.len() as u32), 0).unwrap();
+            addr
+        };
+        let cls = write_cstr(&mut mem, 0x100, "UIWindow");
+        let sel = write_cstr(&mut mem, 0x120, "initWithFrame:");
+        let m_sig = write_cstr(&mut mem, 0x140, "@12@0:4{_CGRect=ffff}8");
+        let s_sig = write_cstr(&mut mem, 0x180, "@24@0:4{CGRect=ffff}8");
+
+        // Stack slots for args beyond registers (`sp` / `va_list` test)
+        let sp = GuestAddr::new(0x1000_1000);
+        mem.write_u32(sp.add(0), sel).unwrap();
+        mem.write_u32(sp.add(4), m_sig).unwrap();
+        mem.write_u32(sp.add(8), s_sig).unwrap();
+
+        let msg = format_c_string_args(
+            "Calling [%s %c%s] with incorrect signature.  Method has %s, selector has %s",
+            &[cls, b'-' as u32],
+            sp,
+            &mem,
+        )
+        .unwrap();
+        assert_eq!(
+            msg,
+            "Calling [UIWindow -initWithFrame:] with incorrect signature.  Method has @12@0:4{_CGRect=ffff}8, selector has @24@0:4{CGRect=ffff}8"
+        );
+
+        // `va_list` (empty reg slice, all args at `ap`), plus flags/precision/null/%f/%lld
+        let ap = GuestAddr::new(0x1000_2000);
+        mem.write_u32(ap.add(0), 0).unwrap(); // NULL %s
+        mem.write_u32(ap.add(4), 0x2a).unwrap(); // %08x
+        let dbl_bits = (3.25f64).to_bits();
+        mem.write_u32(ap.add(8), dbl_bits as u32).unwrap(); // aligned to 8-byte boundary (0x1000_2008)
+        mem.write_u32(ap.add(12), (dbl_bits >> 32) as u32).unwrap();
+        mem.write_u32(ap.add(16), sel).unwrap(); // %.4s
+        let formatted_va = format_c_string_args("%s %08x %.2f %.4s", &[], ap, &mem).unwrap();
+        assert_eq!(formatted_va, "(null) 0000002a 3.25 init");
+    }
+
+    #[test]
+    fn test_eval_c_int_and_f64_prefix_edge_cases() {
+        assert_eq!(eval_c_int_from_cstr("  -42px", 10, true, false), ((-42i32) as u32, None, 5));
+        assert_eq!(eval_c_int_from_cstr("+abc", 10, true, false), (0, None, 0));
+        assert_eq!(eval_c_int_from_cstr("-", 0, true, true), (0, Some(0), 0));
+        assert_eq!(eval_c_int_from_cstr("0xz", 0, true, false), (0, None, 1));
+        assert_eq!(eval_c_int_from_cstr("0xdeadbeef", 0, false, false), (0xdead_beef, None, 10));
+        assert_eq!(
+            eval_c_int_from_cstr("-5", 10, true, true),
+            ((-5i64 as u64) as u32, Some(((-5i64 as u64) >> 32) as u32), 2)
+        );
+        assert_eq!(eval_c_int_from_cstr("1234567890123", 10, true, true), (
+            (1234567890123u64) as u32,
+            Some((1234567890123u64 >> 32) as u32),
+            13,
+        ));
+
+        assert_eq!(parse_f64_prefix("."), (0.0, 0));
+        assert_eq!(parse_f64_prefix("-."), (0.0, 0));
+        assert_eq!(parse_f64_prefix("+.5"), (0.5, 3));
+        assert_eq!(parse_f64_prefix("1.25px"), (1.25, 4));
+    }
+
+    #[test]
+    fn test_scanf_c_bytes_args_formats() {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000_0000), 0x8000);
+        let base = 0x1000_2000u32;
+        let out_x = base + 0x00;
+        let out_y = base + 0x04;
+        let out_w = base + 0x08;
+        let out_h = base + 0x0c;
+        let out_i = base + 0x10;
+        let out_dbl = base + 0x18;
+        let out_str = base + 0x40;
+        let out_val = base + 0x60;
+        let out_n = base + 0x80;
+        let out_b = base + 0x84;
+
+        let sp = GuestAddr::new(0x1000_3000);
+        mem.write_u32(sp.add(0), out_w).unwrap();
+        mem.write_u32(sp.add(4), out_h).unwrap();
+        mem.write_u32(sp.add(8), out_i).unwrap();
+        mem.write_u32(sp.add(12), out_dbl).unwrap();
+        mem.write_u32(sp.add(16), out_str).unwrap();
+        mem.write_u32(sp.add(20), out_val).unwrap();
+        mem.write_u32(sp.add(24), out_n).unwrap();
+        mem.write_u32(sp.add(28), out_b).unwrap();
+
+        let input = b"  { { 12.5 , -3.25 } , { 320, 480 } } -42 0x10 6.5 key=val_99% -7";
+        let fmt = b" { { %f , %f } , { %f , %f } } %d %*i %lf %3s=%[^%]%%%n%hhd";
+        let (matched, consumed) =
+            scanf_c_bytes_args(input, fmt, &[out_x, out_y], sp, &mut mem).unwrap();
+        assert_eq!(matched, 9);
+        assert_eq!(consumed, input.len());
+        assert_eq!(f32::from_bits(mem.read_u32(GuestAddr::new(out_x)).unwrap()), 12.5);
+        assert_eq!(f32::from_bits(mem.read_u32(GuestAddr::new(out_y)).unwrap()), -3.25);
+        assert_eq!(f32::from_bits(mem.read_u32(GuestAddr::new(out_w)).unwrap()), 320.0);
+        assert_eq!(f32::from_bits(mem.read_u32(GuestAddr::new(out_h)).unwrap()), 480.0);
+        assert_eq!(mem.read_u32(GuestAddr::new(out_i)).unwrap() as i32, -42);
+        let mut dbl_bytes = [0u8; 8];
+        mem.read_bytes(GuestAddr::new(out_dbl), &mut dbl_bytes).unwrap();
+        assert_eq!(f64::from_le_bytes(dbl_bytes), 6.5);
+        assert_eq!(BionicBridge::read_c_string(&mem, GuestAddr::new(out_str)).unwrap(), "key");
+        assert_eq!(BionicBridge::read_c_string(&mem, GuestAddr::new(out_val)).unwrap(), "val_99");
+        assert_eq!(mem.read_u32(GuestAddr::new(out_n)).unwrap(), (input.len() - 3) as u32);
+        assert_eq!(mem.read_u8(GuestAddr::new(out_b)).unwrap() as i8, -7);
+
+        // EOF on empty input returns -1
+        let (eof_ret, _) = scanf_c_bytes_args(b"   ", b"%d", &[out_i], sp, &mut mem).unwrap();
+        assert_eq!(eof_ret, -1);
+    }
+
+    #[test]
+    fn test_vfs_stream_fgetc_fgets_fscanf() {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000_0000), 0x8000);
+        let mut bridge = BionicBridge::new(GuestAddr::new(0x0900_0000), GuestAddr::new(0x2000_0000), 0x10000);
+        let stream = 0x1234u32;
+        bridge.vfs_file_streams.insert(
+            stream,
+            (std::sync::Arc::new(b"A\nhello world\n-17 2.5\n".to_vec()), 0),
+        );
+        assert_eq!(bridge.read_stream_byte(stream), Some(b'A'));
+        assert_eq!(bridge.read_stream_byte(stream), Some(b'\n'));
+
+        let fmt_addr = 0x1000_0100u32;
+        let line_sp = GuestAddr::new(0x1000_3100);
+        let i_ptr = 0x1000_0200u32;
+        let f_ptr = 0x1000_0204u32;
+        // Skip "hello world\n" via scanf_stream %*[^\n]\n then read int & float
+        let matched = bridge
+            .scanf_stream(stream, b"%*[^\n] %d %f", &[i_ptr, f_ptr], line_sp, &mut mem)
+            .unwrap();
+        assert_eq!(matched, 2);
+        assert_eq!(mem.read_u32(GuestAddr::new(i_ptr)).unwrap() as i32, -17);
+        assert_eq!(f32::from_bits(mem.read_u32(GuestAddr::new(f_ptr)).unwrap()), 2.5);
+        let _ = fmt_addr;
+    }
+
+    #[test]
+    fn small_heap_spills_share_a_page_and_honor_alignment() {
+        let base = GuestAddr::new(0x2000_0000);
+        let mut mem = FlatMemory::new(base, 4096);
+        let mut bridge = BionicBridge::new(GuestAddr::new(0x0900_0000), base, 0);
+        bridge.set_mmap_bounds(base, base.add(4096));
+        let mut slots = std::collections::HashSet::new();
+        for i in 0..256 {
+            let alignment = if i < 16 { 256 } else { 8 };
+            let p = bridge.alloc_guest_memory(13, alignment, &mut mem);
+            assert!(p >= base && p < base.add(4096));
+            assert_eq!(p.as_u32() % alignment, 0);
+            assert!(slots.insert(p));
+        }
+        assert_eq!(bridge.alloc_guest_memory(13, 8, &mut mem).as_u32(), 0);
+        bridge.free_guest_memory(base.as_u32());
+        assert_eq!(bridge.alloc_guest_memory(13, 16, &mut mem), base);
+        assert_eq!(bridge.alloc_guest_memory(u32::MAX, 8, &mut mem).as_u32(), 0);
+    }
+
+    #[test]
+    fn test_mmap_bounds_and_shared_cursor() {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000_0000), 0x8000);
+        let mut bridge = BionicBridge::new(
+            GuestAddr::new(0x0900_0000),
+            GuestAddr::new(0x1000_4000),
+            0x1000,
+        );
+        // Force heap_current to heap_limit so allocations spill into mmap
+        bridge.heap_current = bridge.heap_limit;
+
+        let shared = Arc::new(AtomicU32::new(0x2000_0000));
+        bridge.set_mmap_bounds(GuestAddr::new(0x2000_0000), GuestAddr::new(0x2001_0000));
+        bridge.set_shared_mmap(shared.clone());
+
+        // Simulate engine SYS_mmap2 reserving [0x2000_0000, 0x2000_4000)
+        shared.store(0x2000_4000, Ordering::SeqCst);
+
+        let a = bridge.alloc_mmap_bytes(0x4000, 0x1000, true).unwrap();
+        assert_eq!(a.as_u32(), 0x2000_4000);
+        assert_eq!(shared.load(Ordering::SeqCst), 0x2000_8000);
+
+        // Overflow request must fail cleanly without moving cursors
+        assert_eq!(bridge.alloc_mmap_bytes(0x9000, 0x1000, true), None);
+        assert_eq!(shared.load(Ordering::SeqCst), 0x2000_8000);
+        assert_eq!(bridge.mmap_current.as_u32(), 0x2000_8000);
+
+        // Exact fit up to mmap_limit succeeds
+        let b = bridge.alloc_mmap_bytes(0x8000, 0x1000, true).unwrap();
+        assert_eq!(b.as_u32(), 0x2000_8000);
+        assert_eq!(bridge.mmap_current.as_u32(), 0x2001_0000);
+
+        // Heap spill at limit returns 0 instead of overflowing past mmap_limit
+        assert_eq!(bridge.alloc_guest_memory(64, 8, &mut mem).as_u32(), 0);
+        assert!(!bridge.heap_allocations.contains_key(&0));
+        assert!(!bridge.heap_block_sizes.contains_key(&0));
+    }
+
+    #[test]
+    fn test_calloc_mul_overflow_returns_null() {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000_0000), 0x8000);
+        let mut bridge = BionicBridge::new(
+            GuestAddr::new(0x0900_0000),
+            GuestAddr::new(0x1000_4000),
+            0x2000,
+        );
+        let mut cpu = walzer32_core::CpuState::new();
+        cpu.set_reg(Reg::R0, 0x8000_0001);
+        cpu.set_reg(Reg::R1, 4);
+        assert!(bridge
+            .handle_svc(BIONIC_SVC_MAGIC | (BionicFuncId::Calloc as u32), &mut cpu, &mut mem)
+            .unwrap());
+        assert_eq!(cpu.reg(Reg::R0), 0);
+
+        // Verify Mmap past limit returns MAP_FAILED (u32::MAX) without advancing cursor
+        bridge.set_mmap_bounds(GuestAddr::new(0x2000_0000), GuestAddr::new(0x2000_2000));
+        cpu.set_reg(Reg::R0, 0);
+        cpu.set_reg(Reg::R1, 0x4000);
+        cpu.set_reg(Reg::R2, 0x3);
+        cpu.set_reg(Reg::R3, 0x22);
+        assert!(bridge
+            .handle_svc(BIONIC_SVC_MAGIC | (BionicFuncId::Mmap as u32), &mut cpu, &mut mem)
+            .unwrap());
+        assert_eq!(cpu.reg(Reg::R0), u32::MAX);
+        assert_eq!(bridge.mmap_current.as_u32(), 0x2000_0000);
+    }
 }

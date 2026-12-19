@@ -13,6 +13,8 @@ pub struct PropertyStore {
     prop_heap_cur: GuestAddr,
     prop_heap_limit: GuestAddr,
     prop_addrs: HashMap<String, GuestAddr>,
+    silenced_libraries: Vec<String>,
+    silenced_flags: HashMap<String, String>,
 }
 
 impl PropertyStore {
@@ -22,6 +24,8 @@ impl PropertyStore {
             prop_heap_cur: heap_start,
             prop_heap_limit: heap_start.add(heap_size),
             prop_addrs: HashMap::new(),
+            silenced_libraries: Vec::new(),
+            silenced_flags: HashMap::new(),
         };
         store.init_default_properties();
         store
@@ -29,31 +33,69 @@ impl PropertyStore {
 
     pub fn init_default_properties(&mut self) {
         let defaults = [
-            ("ro.product.cpu.abi", "armeabi-v7a"),
-            ("ro.product.cpu.abilist", "armeabi-v7a,armeabi"),
-            ("ro.product.cpu.abilist32", "armeabi-v7a,armeabi"),
-            ("ro.product.cpu.abilist64", ""),
-            ("ro.product.cpu.abi2", "armeabi"),
-            ("ro.build.version.sdk", "28"),
-            ("ro.build.version.release", "9"),
+            ("ro.build.version.sdk", "24"),
+            ("ro.build.version.release", "7.0"),
             ("ro.build.version.preview_sdk", "0"),
             ("ro.build.version.codename", "REL"),
             ("ro.build.version.all_codenames", "REL"),
-            ("ro.product.model", "Walzer32 Virtual ARMv7 Device"),
-            ("ro.product.brand", "Walzer32"),
-            ("ro.product.name", "walzer32_v7a"),
-            ("ro.product.device", "walzer32"),
-            ("ro.product.board", "walzer32"),
-            ("ro.product.manufacturer", "Walzer32"),
-            (
-                "ro.build.fingerprint",
-                "Walzer32/walzer32_v7a/walzer32:9/PQ3A.190801.002/1000000:user/release-keys",
-            ),
-            ("ro.build.id", "PQ3A.190801.002"),
+            ("ro.build.version.incremental", "J500FXXU1BQH1"),
+            ("ro.build.version.security_patch", "2016-10-01"),
+            ("ro.build.id", "NRD90M"),
+            ("ro.build.display.id", "NRD90M.J500FXXU1BQH1"),
+            ("ro.build.date", "Wed Sep 20 10:13:53 KST 2017"),
+            ("ro.build.date.utc", "1505870033"),
             ("ro.build.type", "user"),
             ("ro.build.tags", "release-keys"),
+            ("ro.build.user", "dpi"),
+            ("ro.build.host", "SWDD6514"),
+            ("ro.build.flavor", "j5ltexx-user"),
+            ("ro.build.product", "j5lte"),
+            ("ro.build.characteristics", "default"),
+            ("ro.build.description", "j5ltexx-user 7.0 NRD90M J500FXXU1BQH1 release-keys"),
+            (
+                "ro.build.fingerprint",
+                "samsung/j5ltexx/j5lte:7.0/NRD90M/J500FXXU1BQH1:user/release-keys",
+            ),
             ("ro.debuggable", "0"),
+            ("ro.secure", "1"),
+            ("ro.adb.secure", "1"),
+            ("ro.allow.mock.location", "0"),
+            ("ro.kernel.qemu", "0"),
+            ("ro.boot.qemu", "0"),
             ("ro.hardware", "qcom"),
+            ("ro.board.platform", "msm8916"),
+            ("ro.chipname", "msm8916"),
+            ("ro.product.brand", "samsung"),
+            ("ro.product.manufacturer", "samsung"),
+            ("ro.product.model", "SM-J500F"),
+            ("ro.product.device", "j5lte"),
+            ("ro.product.name", "j5ltexx"),
+            ("ro.product.board", "msm8916"),
+            ("ro.product.locale", "en-GB"),
+            ("ro.product.locale.language", "en"),
+            ("ro.product.locale.region", "GB"),
+            ("ro.product.cpu.abi", "armeabi-v7a"),
+            ("ro.product.cpu.abi2", "armeabi"),
+            ("ro.product.cpu.abilist", "armeabi-v7a,armeabi"),
+            ("ro.product.cpu.abilist32", "armeabi-v7a,armeabi"),
+            ("ro.product.cpu.abilist64", ""),
+            ("ro.product.first_api_level", "22"),
+            ("ro.sf.lcd_density", "320"),
+            ("ro.opengles.version", "196609"),
+            ("ro.zygote", "zygote32"),
+            ("ro.dalvik.vm.native.bridge", "0"),
+            ("ro.serialno", "R58M12345AB"),
+            ("ro.boot.serialno", "R58M12345AB"),
+            ("ro.boot.hardware", "qcom"),
+            ("ro.boot.baseband", "msm"),
+            ("ro.boot.bootloader", "J500FXXU1BQH1"),
+            ("ro.boot.verifiedbootstate", "green"),
+            ("persist.sys.dalvik.vm.lib.2", "libart.so"),
+            ("persist.sys.timezone", "Europe/London"),
+            ("net.hostname", "android-4a1c9f02b7e5"),
+            ("sys.boot_completed", "1"),
+            ("dev.bootcomplete", "1"),
+            ("sys.usb.state", "mtp"),
             ("debug.walzer32.engine", "dbt-arm32"),
             ("debug.walzer32.version", "0.1.0"),
         ];
@@ -61,6 +103,55 @@ impl PropertyStore {
         for (k, v) in defaults {
             self.properties.insert(k.to_string(), v.to_string());
         }
+    }
+
+    /// Loads a Guard Silence configuration (e.g. from silence/<package>) to neutralize
+    /// anticheat/protection SDKs (such as INCA GameGuard libstub.so) and override properties.
+    pub fn load_silence_config(&mut self, config: &str) {
+        for line in config.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(flag) = trimmed.strip_prefix("flag:") {
+                let parts: Vec<&str> = flag.splitn(2, '=').collect();
+                if parts.len() == 2 {
+                    self.silenced_flags.insert(parts[0].trim().to_string(), parts[1].trim().to_string());
+                }
+            } else if trimmed.contains('=') {
+                let parts: Vec<&str> = trimmed.splitn(2, '=').collect();
+                if parts.len() == 2 {
+                    self.set(parts[0].trim(), parts[1].trim());
+                }
+            } else {
+                // Silenced library name (e.g. libstub, libprotection)
+                self.silenced_libraries.push(trimmed.to_string());
+            }
+        }
+    }
+
+    /// Alias for load_silence_config
+    pub fn load_silence_prop(&mut self, content: &str) {
+        self.load_silence_config(content);
+    }
+
+    /// Checks if a dynamic library should be silenced (answered as no-op instead of loaded)
+    pub fn is_library_silenced(&self, name: &str) -> bool {
+        let clean_name = name.strip_prefix("lib").unwrap_or(name);
+        let clean_name = clean_name.strip_suffix(".so").unwrap_or(clean_name);
+        self.silenced_libraries.iter().any(|s| {
+            let s_clean = s.strip_prefix("lib").unwrap_or(s);
+            let s_clean = s_clean.strip_suffix(".so").unwrap_or(s_clean);
+            name.contains(s.as_str()) || s_clean == clean_name
+        })
+    }
+
+    pub fn silenced_libraries(&self) -> &[String] {
+        &self.silenced_libraries
+    }
+
+    pub fn silenced_flags(&self) -> &HashMap<String, String> {
+        &self.silenced_flags
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
@@ -276,7 +367,9 @@ mod tests {
         let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x4000);
         let store = PropertyStore::new(GuestAddr::new(0x1000), 0x1000);
 
-        assert_eq!(store.get("ro.build.version.sdk"), Some("28"));
+        assert_eq!(store.get("ro.build.version.sdk"), Some("24"));
+        assert_eq!(store.get("ro.product.model"), Some("SM-J500F"));
+        assert_eq!(store.get("ro.product.brand"), Some("samsung"));
         assert_eq!(store.get("ro.product.cpu.abi"), Some("armeabi-v7a"));
         assert_eq!(store.get("ro.nonexistent"), None);
 
@@ -288,7 +381,34 @@ mod tests {
 
         let mut buf = [0u8; 3];
         mem.read_bytes(out_addr, &mut buf).unwrap();
-        assert_eq!(&buf, b"28\0");
+        assert_eq!(&buf, b"24\0");
+    }
+
+    #[test]
+    fn test_property_store_silence_config() {
+        let mut store = PropertyStore::new(GuestAddr::new(0x1000), 0x1000);
+
+        let config = "\
+# INCA GameGuard bypass
+libstub
+libanticheat.so
+flag:android.support.v4.security.coM5#true=true
+ro.debuggable=0
+ro.secure=1
+service.adb.tcp.port=-1
+";
+        store.load_silence_config(config);
+
+        assert!(store.is_library_silenced("libstub.so"));
+        assert!(store.is_library_silenced("libstub"));
+        assert!(store.is_library_silenced("libanticheat.so"));
+        assert!(!store.is_library_silenced("libunity.so"));
+
+        assert_eq!(store.get("service.adb.tcp.port"), Some("-1"));
+        assert_eq!(
+            store.silenced_flags().get("android.support.v4.security.coM5#true"),
+            Some(&"true".to_string())
+        );
     }
 
     #[test]

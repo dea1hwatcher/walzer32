@@ -131,3 +131,109 @@ fn test_bionic_dlopen_and_dlsym() {
     );
     assert_eq!(bridge.resolve("NonExistent"), None);
 }
+
+#[test]
+fn test_bionic_dlclose_silenced_handle_and_fopen_vfs() {
+    let mut mem = FlatMemory::new(GuestAddr::new(0x1000_0000), 0x40_000);
+    let mut bridge = BionicBridge::new(
+        GuestAddr::new(0x1000_0000),
+        GuestAddr::new(0x1000_2000),
+        0x10_000,
+    );
+    bridge.install_stubs(&mut mem).unwrap();
+    bridge
+        .properties
+        .load_silence_config("libcrashlytics.so");
+    bridge
+        .vfs
+        .register_file("/assets/config.txt", b"hello_vfs_123".to_vec());
+
+    let mut cpu = CpuState::new();
+
+    // Silenced dlopen -> 0xB100_511E, dlclose(0xB100_511E) -> 0
+    let s_addr = GuestAddr::new(0x1000_5000);
+    mem.write_bytes(s_addr, b"libcrashlytics.so\0").unwrap();
+    cpu.set_reg(Reg::R0, s_addr.as_u32());
+    cpu.set_reg(Reg::R1, 0);
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Dlopen as u32, &mut cpu, &mut mem)
+        .unwrap();
+    let silenced_h = cpu.reg(Reg::R0);
+    assert_eq!(silenced_h, 0xB100_511E);
+
+    cpu.set_reg(Reg::R0, silenced_h);
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Dlclose as u32, &mut cpu, &mut mem)
+        .unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+
+    // Invalid dlclose -> -1
+    cpu.set_reg(Reg::R0, 0xDEAD_0001);
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Dlclose as u32, &mut cpu, &mut mem)
+        .unwrap();
+    assert_eq!(cpu.reg(Reg::R0), u32::MAX);
+
+    // Read-only fopen -> VFS backing -> fread + fseek + ftell + fwrite(ro=0) + fclose
+    let vfs_path = GuestAddr::new(0x1000_5040);
+    let mode_r = GuestAddr::new(0x1000_5080);
+    mem.write_bytes(vfs_path, b"/assets/config.txt\0").unwrap();
+    mem.write_bytes(mode_r, b"rb\0").unwrap();
+    cpu.set_reg(Reg::R0, vfs_path.as_u32());
+    cpu.set_reg(Reg::R1, mode_r.as_u32());
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Fopen as u32, &mut cpu, &mut mem)
+        .unwrap();
+    let stream = cpu.reg(Reg::R0);
+    assert_ne!(stream, 0);
+
+    let read_buf = GuestAddr::new(0x1000_5100);
+    cpu.set_reg(Reg::R0, read_buf.as_u32());
+    cpu.set_reg(Reg::R1, 1);
+    cpu.set_reg(Reg::R2, 5);
+    cpu.set_reg(Reg::R3, stream);
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Fread as u32, &mut cpu, &mut mem)
+        .unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 5);
+    let mut got = [0u8; 5];
+    mem.read_bytes(read_buf, &mut got).unwrap();
+    assert_eq!(&got, b"hello");
+
+    cpu.set_reg(Reg::R0, stream);
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Ftell as u32, &mut cpu, &mut mem)
+        .unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 5);
+
+    // fseek(stream, -3, SEEK_END) -> ftell == 10
+    cpu.set_reg(Reg::R0, stream);
+    cpu.set_reg(Reg::R1, (-3i32) as u32);
+    cpu.set_reg(Reg::R2, 2);
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Fseek as u32, &mut cpu, &mut mem)
+        .unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+
+    cpu.set_reg(Reg::R0, stream);
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Ftell as u32, &mut cpu, &mut mem)
+        .unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 10);
+
+    // fwrite on read-only stream must return 0 instead of fake nmemb
+    cpu.set_reg(Reg::R0, read_buf.as_u32());
+    cpu.set_reg(Reg::R1, 1);
+    cpu.set_reg(Reg::R2, 5);
+    cpu.set_reg(Reg::R3, stream);
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Fwrite as u32, &mut cpu, &mut mem)
+        .unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+
+    cpu.set_reg(Reg::R0, stream);
+    bridge
+        .handle_svc(BIONIC_SVC_MAGIC | BionicFuncId::Fclose as u32, &mut cpu, &mut mem)
+        .unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+}

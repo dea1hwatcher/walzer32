@@ -61,6 +61,25 @@ fn read_str(mem: &impl Memory, addr: GuestAddr) -> String {
 // ── Character classification tests ──────────────────────────────────────────
 
 #[test]
+fn legacy_bionic_inline_tables_include_eof() {
+    let (bridge, mem, _) = setup();
+    let table = |name: &str| GuestAddr::new(mem.read_u32(bridge.symbol_table[name]).unwrap());
+    let class = table("_ctype_");
+    let flags = |c: u8| mem.read_u8(class.add(1 + u32::from(c))).unwrap();
+    assert_eq!(mem.read_u8(class).unwrap(), 0);
+    assert_eq!(flags(b' '), 0x88);
+    assert_eq!(flags(b'\n'), 0x28);
+    assert_eq!(flags(b'!'), 0x10);
+    assert_eq!(flags(b'9'), 0x04);
+    assert_eq!(flags(b'F'), 0x41);
+    for (name, c, expected) in [("_tolower_tab_", b'A', b'a'), ("_toupper_tab_", b'z', b'Z')] {
+        let base = table(name);
+        assert_eq!(mem.read_u16(base).unwrap(), u16::MAX);
+        assert_eq!(mem.read_u16(base.add(2 * (1 + u32::from(c)))).unwrap(), u16::from(expected));
+    }
+}
+
+#[test]
 fn test_ctype_classification() {
     let (mut bridge, mut mem, mut cpu) = setup();
 

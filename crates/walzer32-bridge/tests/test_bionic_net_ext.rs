@@ -344,3 +344,189 @@ fn test_getaddrinfo_and_multiplexers() {
     call_bionic(&mut bridge, BionicFuncId::Ppoll, &mut cpu, &mut mem).unwrap();
     assert_eq!(cpu.reg(Reg::R0), 0);
 }
+
+#[test]
+fn test_real_tcp_loopback_poll_accept_send_recv_getsockopt() {
+    let (mut bridge, mut mem, mut cpu) = setup();
+
+    // 1. Create server & client sockets
+    cpu.set_reg(Reg::R0, 2); // AF_INET
+    cpu.set_reg(Reg::R1, 1); // SOCK_STREAM
+    cpu.set_reg(Reg::R2, 0);
+    call_bionic(&mut bridge, BionicFuncId::Socket, &mut cpu, &mut mem).unwrap();
+    let srv_fd = cpu.reg(Reg::R0);
+
+    cpu.set_reg(Reg::R0, 2);
+    cpu.set_reg(Reg::R1, 1);
+    cpu.set_reg(Reg::R2, 0);
+    call_bionic(&mut bridge, BionicFuncId::Socket, &mut cpu, &mut mem).unwrap();
+    let cli_fd = cpu.reg(Reg::R0);
+    assert_ne!(srv_fd, cli_fd);
+
+    // 2. bind(srv_fd, 127.0.0.1:0)
+    let sa = scratch(0x600);
+    mem.write_u16(sa, 2).unwrap(); // AF_INET
+    mem.write_u16(sa.add(2), 0).unwrap(); // ephemeral port 0
+    mem.write_bytes(sa.add(4), &[127, 0, 0, 1]).unwrap();
+    mem.write_bytes(sa.add(8), &[0u8; 8]).unwrap();
+
+    cpu.set_reg(Reg::R0, srv_fd);
+    cpu.set_reg(Reg::R1, sa.as_u32());
+    cpu.set_reg(Reg::R2, 16);
+    call_bionic(&mut bridge, BionicFuncId::SocketBind, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+
+    // listen(srv_fd, 4)
+    cpu.set_reg(Reg::R0, srv_fd);
+    cpu.set_reg(Reg::R1, 4);
+    call_bionic(&mut bridge, BionicFuncId::SocketListen, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+
+    // getsockname(srv_fd, &bound_sa, &len) -> obtain ephemeral port
+    let bound_sa = scratch(0x620);
+    let len_ptr = scratch(0x640);
+    mem.write_u32(len_ptr, 16).unwrap();
+    cpu.set_reg(Reg::R0, srv_fd);
+    cpu.set_reg(Reg::R1, bound_sa.as_u32());
+    cpu.set_reg(Reg::R2, len_ptr.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::SocketGetSockname, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    let port_be = mem.read_u16(bound_sa.add(2)).unwrap();
+    assert_ne!(port_be, 0);
+
+    // 3. connect(cli_fd, bound_sa, 16)
+    cpu.set_reg(Reg::R0, cli_fd);
+    cpu.set_reg(Reg::R1, bound_sa.as_u32());
+    cpu.set_reg(Reg::R2, 16);
+    call_bionic(&mut bridge, BionicFuncId::SocketConnect, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+
+    // 4. accept(srv_fd, NULL, NULL)
+    cpu.set_reg(Reg::R0, srv_fd);
+    cpu.set_reg(Reg::R1, 0);
+    cpu.set_reg(Reg::R2, 0);
+    call_bionic(&mut bridge, BionicFuncId::SocketAccept, &mut cpu, &mut mem).unwrap();
+    let acc_fd = cpu.reg(Reg::R0);
+    assert_ne!(acc_fd, u32::MAX);
+
+    // 5. send("PING") on cli_fd -> poll(acc_fd, POLLIN) -> recv on acc_fd
+    let msg = scratch(0x660);
+    mem.write_bytes(msg, b"PING").unwrap();
+    cpu.set_reg(Reg::R0, cli_fd);
+    cpu.set_reg(Reg::R1, msg.as_u32());
+    cpu.set_reg(Reg::R2, 4);
+    cpu.set_reg(Reg::R3, 0);
+    call_bionic(&mut bridge, BionicFuncId::SocketSend, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 4);
+
+    let pfd = scratch(0x680);
+    mem.write_u32(pfd, acc_fd).unwrap();
+    mem.write_u16(pfd.add(4), 1).unwrap(); // POLLIN
+    mem.write_u16(pfd.add(6), 0).unwrap();
+    cpu.set_reg(Reg::R0, pfd.as_u32());
+    cpu.set_reg(Reg::R1, 1);
+    cpu.set_reg(Reg::R2, 50);
+    call_bionic(&mut bridge, BionicFuncId::Poll, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 1);
+    assert_ne!(mem.read_u16(pfd.add(6)).unwrap() & 1, 0);
+
+    let rbuf = scratch(0x6A0);
+    cpu.set_reg(Reg::R0, acc_fd);
+    cpu.set_reg(Reg::R1, rbuf.as_u32());
+    cpu.set_reg(Reg::R2, 4);
+    cpu.set_reg(Reg::R3, 0);
+    call_bionic(&mut bridge, BionicFuncId::SocketRecv, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 4);
+    let mut got = [0u8; 4];
+    mem.read_bytes(rbuf, &mut got).unwrap();
+    assert_eq!(&got, b"PING");
+
+    // 6. getsockopt(cli_fd, SOL_SOCKET=1, SO_ERROR=4, &optval, &optlen_on_sp)
+    let optval_ptr = scratch(0x6C0);
+    let optlen_ptr = scratch(0x6D0);
+    let sp_ptr = scratch(0x6E0);
+    mem.write_u32(optval_ptr, 0xDEAD_BEEF).unwrap();
+    mem.write_u32(optval_ptr.add(4), 0xCAFE_BABE).unwrap();
+    mem.write_u32(optlen_ptr, 0).unwrap();
+    mem.write_u32(sp_ptr, optlen_ptr.as_u32()).unwrap();
+    cpu.set_sp(sp_ptr.as_u32());
+    cpu.set_reg(Reg::R0, cli_fd);
+    cpu.set_reg(Reg::R1, 1);
+    cpu.set_reg(Reg::R2, 4);
+    cpu.set_reg(Reg::R3, optval_ptr.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::SocketGetsockopt, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    assert_eq!(mem.read_u32(optval_ptr).unwrap(), 0);
+    assert_eq!(mem.read_u32(optval_ptr.add(4)).unwrap(), 0xCAFE_BABE); // must NOT corrupt optval + 4!
+    assert_eq!(mem.read_u32(optlen_ptr).unwrap(), 4);
+
+    for fd in [acc_fd, cli_fd, srv_fd] {
+        cpu.set_reg(Reg::R0, fd);
+        call_bionic(&mut bridge, BionicFuncId::SocketClose, &mut cpu, &mut mem).unwrap();
+    }
+}
+
+#[test]
+fn test_dns_https_service_gethostname_and_socketpair_ipc() {
+    let (mut bridge, mut mem, mut cpu) = setup();
+
+    // 1. getaddrinfo("127.0.0.1", "https", NULL, &res) -> port 443
+    let node_str = scratch(0x700);
+    let serv_str = scratch(0x720);
+    let res_ptr = scratch(0x740);
+    mem.write_bytes(node_str, b"127.0.0.1\0").unwrap();
+    mem.write_bytes(serv_str, b"https\0").unwrap();
+    cpu.set_reg(Reg::R0, node_str.as_u32());
+    cpu.set_reg(Reg::R1, serv_str.as_u32());
+    cpu.set_reg(Reg::R2, 0);
+    cpu.set_reg(Reg::R3, res_ptr.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Getaddrinfo, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    let ai = GuestAddr::new(mem.read_u32(res_ptr).unwrap());
+    let sa = GuestAddr::new(mem.read_u32(ai.add(20)).unwrap());
+    assert_eq!(u16::from_be(mem.read_u16(sa.add(2)).unwrap()), 443);
+
+    // freeaddrinfo releases list safely
+    cpu.set_reg(Reg::R0, ai.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Freeaddrinfo, &mut cpu, &mut mem).unwrap();
+
+    // 2. gethostname actually writes hostname string (distinct from Fdopen!)
+    let hbuf = scratch(0x760);
+    cpu.set_reg(Reg::R0, hbuf.as_u32());
+    cpu.set_reg(Reg::R1, 64);
+    call_bionic(&mut bridge, BionicFuncId::Gethostname, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    let mut name_bytes = [0u8; 16];
+    mem.read_bytes(hbuf, &mut name_bytes).unwrap();
+    assert_eq!(&name_bytes[..15], b"walzer32-device");
+
+    // 3. socketpair real IPC delivery
+    let sv = scratch(0x7A0);
+    cpu.set_reg(Reg::R0, 1);
+    cpu.set_reg(Reg::R1, 1);
+    cpu.set_reg(Reg::R2, 0);
+    cpu.set_reg(Reg::R3, sv.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Socketpair, &mut cpu, &mut mem).unwrap();
+    let fd0 = mem.read_u32(sv).unwrap();
+    let fd1 = mem.read_u32(sv.add(4)).unwrap();
+
+    let sbuf = scratch(0x7C0);
+    let rbuf = scratch(0x7E0);
+    mem.write_bytes(sbuf, b"IPC!").unwrap();
+    cpu.set_reg(Reg::R0, fd0);
+    cpu.set_reg(Reg::R1, sbuf.as_u32());
+    cpu.set_reg(Reg::R2, 4);
+    cpu.set_reg(Reg::R3, 0);
+    call_bionic(&mut bridge, BionicFuncId::SocketSend, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 4);
+
+    cpu.set_reg(Reg::R0, fd1);
+    cpu.set_reg(Reg::R1, rbuf.as_u32());
+    cpu.set_reg(Reg::R2, 4);
+    cpu.set_reg(Reg::R3, 0);
+    call_bionic(&mut bridge, BionicFuncId::SocketRecv, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 4);
+    let mut ipc_got = [0u8; 4];
+    mem.read_bytes(rbuf, &mut ipc_got).unwrap();
+    assert_eq!(&ipc_got, b"IPC!");
+}

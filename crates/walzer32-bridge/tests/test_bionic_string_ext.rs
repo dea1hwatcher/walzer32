@@ -74,8 +74,8 @@ fn test_printf_and_fprintf() {
     assert_eq!(bridge.logs[0].tag, "stdout");
     assert_eq!(bridge.logs[0].text, "Hello from printf!\n");
 
-    // fprintf to stderr (stream in R0, fmt in R1)
-    cpu.set_reg(Reg::R0, 2); // stderr stream
+    // fprintf to stderr (stream in R0, fmt in R1); `stderr` is the FILE* at stub_base + 0x4100
+    cpu.set_reg(Reg::R0, STUB_BASE + 0x4100);
     cpu.set_reg(Reg::R1, str_addr.as_u32());
     call_bionic(&mut bridge, BionicFuncId::Fprintf, &mut cpu, &mut mem).unwrap();
     assert_eq!(cpu.reg(Reg::R0), 19);
@@ -85,10 +85,32 @@ fn test_printf_and_fprintf() {
 }
 
 #[test]
-fn test_sscanf_stub() {
+fn test_sscanf_null_input_returns_eof() {
     let (mut bridge, mut mem, mut cpu) = setup();
     call_bionic(&mut bridge, BionicFuncId::Sscanf, &mut cpu, &mut mem).unwrap();
-    assert_eq!(cpu.reg(Reg::R0), 0);
+    assert_eq!(cpu.reg(Reg::R0), 0xFFFF_FFFF); // EOF for a NULL input string
+}
+
+#[test]
+fn test_sscanf_parses_int_and_string() {
+    let (mut bridge, mut mem, mut cpu) = setup();
+    let input = scratch(0x200);
+    let fmt = scratch(0x240);
+    let out_int = scratch(0x280);
+    let out_str = scratch(0x2C0);
+    write_str(&mut mem, input, "42 hello");
+    write_str(&mut mem, fmt, "%d %s");
+    mem.write_u32(out_int, 0).unwrap();
+    mem.write_u32(out_str.add(16), 0).unwrap();
+
+    cpu.set_reg(Reg::R0, input.as_u32());
+    cpu.set_reg(Reg::R1, fmt.as_u32());
+    cpu.set_reg(Reg::R2, out_int.as_u32());
+    cpu.set_reg(Reg::R3, out_str.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Sscanf, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 2);
+    assert_eq!(mem.read_u32(out_int).unwrap(), 42);
+    assert_eq!(read_str(&mem, out_str), "hello");
 }
 
 // ── vsprintf & vsnprintf ─────────────────────────────────────────────────────

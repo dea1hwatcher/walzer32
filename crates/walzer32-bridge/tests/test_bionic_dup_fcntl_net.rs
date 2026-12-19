@@ -195,12 +195,17 @@ fn test_name_resolution() {
     call_bionic(&mut bridge, BionicFuncId::Gethostbyname, &mut cpu, &mut mem).unwrap();
     assert_eq!(cpu.reg(Reg::R0), 0);
 
-    // gethostbyname_r(..., result_ptr, ...) -> ENOENT (2), *result_ptr = 0
+    // gethostbyname_r(name=NULL, ret, buf, buflen, result_ptr_on_stack, h_errnop_on_stack) -> ENOENT (2)
     mem.write_u32(res_ptr, 0x1234_5678).unwrap();
+    let sp_buf = scratch(0x180);
+    let herr_ptr = scratch(0x190);
+    mem.write_u32(sp_buf, res_ptr.as_u32()).unwrap();
+    mem.write_u32(sp_buf.add(4), herr_ptr.as_u32()).unwrap();
+    cpu.set_sp(sp_buf.as_u32());
     cpu.set_reg(Reg::R0, 0);
     cpu.set_reg(Reg::R1, 0);
     cpu.set_reg(Reg::R2, 0);
-    cpu.set_reg(Reg::R3, res_ptr.as_u32());
+    cpu.set_reg(Reg::R3, 256);
     call_bionic(&mut bridge, BionicFuncId::GethostbynameR, &mut cpu, &mut mem).unwrap();
     assert_eq!(cpu.reg(Reg::R0), 2);
     assert_eq!(mem.read_u32(res_ptr).unwrap(), 0);
