@@ -25,7 +25,7 @@ use walzer32_ir::{BlockExit, Lifter, SuperblockOptimizer, TraceBuilder};
 use crate::engine::DbtEngine;
 
 pub const AOT_CACHE_MAGIC: u32 = 0x5452_4443; // "TRDC" (Walzer32 DBT Cache)
-pub const AOT_CACHE_VERSION: u32 = 1;
+pub const AOT_CACHE_VERSION: u32 = 2;
 pub const AOT_TARGET_ARCH_AARCH64: u32 = 0xAA64;
 pub const AOT_HEADER_SIZE: usize = 88;
 
@@ -340,6 +340,13 @@ impl AotDiskCache {
                     record_data.push(*rm as u8);
                     record_data.extend_from_slice(&fallthrough.as_u32().to_le_bytes());
                 }
+                BlockExit::IndirectLink { cond, rm, ret_addr, fallthrough } => {
+                    record_data.push(9);
+                    record_data.push(*cond as u8);
+                    record_data.push(*rm as u8);
+                    record_data.extend_from_slice(&ret_addr.to_le_bytes());
+                    record_data.extend_from_slice(&fallthrough.as_u32().to_le_bytes());
+                }
             }
 
             // Patch sites
@@ -563,6 +570,17 @@ impl AotDiskCache {
                     r_off += 4;
                     BlockExit::IndirectCond { cond, rm, fallthrough }
                 }
+                9 => {
+                    let cond = Cond::from_u8(record_slice[r_off]);
+                    r_off += 1;
+                    let rm = Reg::from_u8(record_slice[r_off]).unwrap_or(Reg::R0);
+                    r_off += 1;
+                    let ret_addr = LittleEndian::read_u32(&record_slice[r_off..r_off + 4]);
+                    r_off += 4;
+                    let fallthrough = GuestAddr::new(LittleEndian::read_u32(&record_slice[r_off..r_off + 4]));
+                    r_off += 4;
+                    BlockExit::IndirectLink { cond, rm, ret_addr, fallthrough }
+                }
                 _ => {
                     let addr = GuestAddr::new(LittleEndian::read_u32(&record_slice[r_off..r_off + 4]));
                     r_off += 4;
@@ -745,7 +763,8 @@ impl AotScanner {
                         worklist.push_back(target);
                         worklist.push_back(fallthrough);
                     }
-                    BlockExit::IndirectCond { fallthrough, .. } => {
+                    BlockExit::IndirectCond { fallthrough, .. }
+                    | BlockExit::IndirectLink { fallthrough, .. } => {
                         worklist.push_back(fallthrough);
                     }
                     _ => {}

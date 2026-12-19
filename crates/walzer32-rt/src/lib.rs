@@ -3,6 +3,7 @@ pub mod async_jit;
 pub mod cache;
 pub mod engine;
 pub mod futex;
+pub mod jit_dispatch;
 pub mod jit_memory;
 pub mod jit_pool;
 pub mod signals;

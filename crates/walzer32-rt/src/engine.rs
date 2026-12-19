@@ -5,7 +5,7 @@ use walzer32_core::{CpuState, Cpsr, GuestAddr, Memory, MemoryError, Reg};
 use walzer32_emitter_a64::{A64Compiler, PatchTarget};
 use walzer32_interp::{InterpError, Interpreter, StepResult};
 use walzer32_ir::{Lifter, SuperblockOptimizer, TraceBuilder};
-use crate::cache::JitCache;
+use crate::cache::{DispatchHit, JitCache, ThreadDispatch};
 use crate::futex::{FutexError, FutexManager};
 use crate::jit_pool::JitPool;
 use crate::syscall::{futex_op, nr, SyscallArgs};
@@ -30,7 +30,12 @@ pub struct SharedJit {
 }
 
 impl SharedJit {
-    pub fn new(cache: JitCache, pool: JitPool) -> Self {
+    pub fn new(mut cache: JitCache, mut pool: JitPool) -> Self {
+        // Once shared, readers may dispatch without locking the pool. Publish
+        // only executable pages, including blocks compiled before promotion.
+        if pool.flush_current().is_err() {
+            cache.clear();
+        }
         Self {
             cache: RwLock::new(cache),
             pool: Mutex::new(pool),
@@ -73,6 +78,14 @@ pub trait SyscallHandler: Send {
     }
 
     fn set_mmap_base(&mut self, _base: GuestAddr) {}
+
+    fn set_mmap_bounds(&mut self, base: GuestAddr, _limit: GuestAddr) {
+        self.set_mmap_base(base);
+    }
+
+    fn mmap_limit(&self) -> GuestAddr {
+        GuestAddr::new(0xFFFF_F000)
+    }
 
     fn signal_state(&self) -> Option<&crate::signals::SignalState> {
         None
@@ -120,6 +133,7 @@ pub struct DefaultSyscallHandler {
     pub vfs: crate::vfs::VirtualFileSystem,
     pub brk: u32,
     pub mmap_current: GuestAddr,
+    pub mmap_limit: GuestAddr,
     pub signal_state: crate::signals::SignalState,
 }
 
@@ -136,6 +150,7 @@ impl Default for DefaultSyscallHandler {
             vfs: crate::vfs::VirtualFileSystem::new(),
             brk: 0x4000_0000,
             mmap_current: GuestAddr::new(0x7800_0000),
+            mmap_limit: GuestAddr::new(0xFFFF_F000),
             signal_state: crate::signals::SignalState::new(),
         }
     }
@@ -154,6 +169,7 @@ impl DefaultSyscallHandler {
             vfs: crate::vfs::VirtualFileSystem::new(),
             brk: 0x4000_0000,
             mmap_current: GuestAddr::new(0x7800_0000),
+            mmap_limit: GuestAddr::new(0xFFFF_F000),
             signal_state: crate::signals::SignalState::new(),
         }
     }
@@ -170,6 +186,7 @@ impl DefaultSyscallHandler {
             vfs,
             brk: 0x4000_0000,
             mmap_current: GuestAddr::new(0x7800_0000),
+            mmap_limit: GuestAddr::new(0xFFFF_F000),
             signal_state: crate::signals::SignalState::new(),
         }
     }
@@ -180,6 +197,24 @@ impl DefaultSyscallHandler {
         next_tid: Arc<AtomicU32>,
         shared_mmap: Option<Arc<AtomicU32>>,
         clear_child_tid: Option<GuestAddr>,
+    ) -> Self {
+        Self::for_child_thread_with_vfs(
+            futex,
+            tid,
+            next_tid,
+            shared_mmap,
+            clear_child_tid,
+            crate::vfs::VirtualFileSystem::new(),
+        )
+    }
+
+    pub fn for_child_thread_with_vfs(
+        futex: FutexManager,
+        tid: u32,
+        next_tid: Arc<AtomicU32>,
+        shared_mmap: Option<Arc<AtomicU32>>,
+        clear_child_tid: Option<GuestAddr>,
+        vfs: crate::vfs::VirtualFileSystem,
     ) -> Self {
         let mmap_val = shared_mmap
             .as_ref()
@@ -193,10 +228,43 @@ impl DefaultSyscallHandler {
             clear_child_tid,
             pending_clone: None,
             shared_mmap,
-            vfs: crate::vfs::VirtualFileSystem::new(),
+            vfs,
             brk: 0x4000_0000,
             mmap_current: GuestAddr::new(mmap_val),
+            mmap_limit: GuestAddr::new(0xFFFF_F000),
             signal_state: crate::signals::SignalState::new(),
+        }
+    }
+
+    fn alloc_mmap_region(&mut self, aligned_len: usize) -> Option<GuestAddr> {
+        let len_u32 = u32::try_from(aligned_len).ok()?;
+        let limit = self.mmap_limit.as_u32();
+        if let Some(cursor) = &self.shared_mmap {
+            let mut allocated = None;
+            let res = cursor.try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                let page = (cur + 0xFFF) & !0xFFF;
+                let end = page.checked_add(len_u32)?;
+                if end > limit {
+                    return None;
+                }
+                allocated = Some(GuestAddr::new(page));
+                Some(end)
+            });
+            if res.is_ok() {
+                if let Some(addr) = allocated {
+                    self.mmap_current = addr.add(len_u32);
+                    return Some(addr);
+                }
+            }
+            None
+        } else {
+            let page = (self.mmap_current.as_u32() + 0xFFF) & !0xFFF;
+            let end = page.checked_add(len_u32)?;
+            if end > limit {
+                return None;
+            }
+            self.mmap_current = GuestAddr::new(end);
+            Some(GuestAddr::new(page))
         }
     }
 }
@@ -572,17 +640,24 @@ impl SyscallHandler for DefaultSyscallHandler {
                 let fd = args.arg4;
                 let _pgoff = args.arg5;
 
-                let aligned_len = (len + 0xFFF) & !0xFFF;
+                let Some(aligned_len) = len.checked_add(0xFFF).map(|v| v & !0xFFF) else {
+                    cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
+                    return Ok(None);
+                };
+                if aligned_len == 0 {
+                    cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                    return Ok(None);
+                }
                 let map_addr = if req_addr != 0 {
                     GuestAddr::new(req_addr)
-                } else if let Some(cursor) = &self.shared_mmap {
-                    let prev = cursor.fetch_add(aligned_len as u32, Ordering::SeqCst);
-                    self.mmap_current = GuestAddr::new(prev.wrapping_add(aligned_len as u32));
-                    GuestAddr::new(prev)
                 } else {
-                    let addr = self.mmap_current;
-                    self.mmap_current = self.mmap_current.add(aligned_len as u32);
-                    addr
+                    match self.alloc_mmap_region(aligned_len) {
+                        Some(addr) => addr,
+                        None => {
+                            cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
+                            return Ok(None);
+                        }
+                    }
                 };
 
                 // Commit physical pages in ArenaMemory before copying ashmem or applying mprotect
@@ -605,8 +680,19 @@ impl SyscallHandler for DefaultSyscallHandler {
                 Ok(None)
             }
             nr::MUNMAP => {
-                let _addr = GuestAddr::new(args.arg0);
-                let _len = args.arg1 as usize;
+                let addr = GuestAddr::new(args.arg0);
+                let len = args.arg1 as usize;
+                if len == 0 {
+                    cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                    return Ok(None);
+                }
+                let page_addr = GuestAddr::new(addr.as_u32() & !0xFFF);
+                let page_offset = (addr.as_u32() & 0xFFF) as usize;
+                let aligned_len = len
+                    .saturating_add(page_offset)
+                    .saturating_add(0xFFF)
+                    & !0xFFF;
+                let _ = mem.decommit_range(page_addr, aligned_len);
                 cpu.set_reg(Reg::R0, 0); // Success
                 Ok(None)
             }
@@ -932,6 +1018,15 @@ impl SyscallHandler for DefaultSyscallHandler {
         }
     }
 
+    fn set_mmap_bounds(&mut self, base: GuestAddr, limit: GuestAddr) {
+        self.mmap_limit = limit;
+        self.set_mmap_base(base);
+    }
+
+    fn mmap_limit(&self) -> GuestAddr {
+        self.mmap_limit
+    }
+
     fn signal_state(&self) -> Option<&crate::signals::SignalState> {
         Some(&self.signal_state)
     }
@@ -980,7 +1075,7 @@ pub struct DbtEngine<M: Memory> {
     pub cache: JitCache,
     pub pool: JitPool,
     pub shared_jit: Option<Arc<SharedJit>>,
-    local_hot_counts: std::collections::HashMap<GuestAddr, u32>,
+    dispatch: ThreadDispatch,
     pub syscall_handler: Box<dyn SyscallHandler>,
     pub total_insts_executed: u64,
     pub telemetry: crate::telemetry::TelemetryManager,
@@ -990,6 +1085,13 @@ pub struct DbtEngine<M: Memory> {
     pub last_svc_imm: Option<u32>,
     pub recent_blocks: [GuestAddr; 64],
     pub recent_blocks_idx: usize,
+    /// Execution statistics: how blocks leave the JIT and how often the host loop runs.
+    pub stat_steps: u64,
+    pub stat_direct_exits: u64,
+    pub stat_indirect_exits: u64,
+    pub stat_svc_exits: u64,
+    pub stat_invalid_exits: u64,
+    pub stat_superblock_entries: u64,
 }
 
 impl<M: Memory> DbtEngine<M> {
@@ -1000,7 +1102,7 @@ impl<M: Memory> DbtEngine<M> {
             cache: JitCache::new(),
             pool: JitPool::new(),
             shared_jit: None,
-            local_hot_counts: std::collections::HashMap::new(),
+            dispatch: ThreadDispatch::default(),
             syscall_handler: Box::new(DefaultSyscallHandler::default()),
             total_insts_executed: 0,
             telemetry: crate::telemetry::TelemetryManager::new(),
@@ -1010,6 +1112,12 @@ impl<M: Memory> DbtEngine<M> {
             last_svc_imm: None,
             recent_blocks: [GuestAddr::new(0); 64],
             recent_blocks_idx: 0,
+            stat_steps: 0,
+            stat_direct_exits: 0,
+            stat_indirect_exits: 0,
+            stat_svc_exits: 0,
+            stat_invalid_exits: 0,
+            stat_superblock_entries: 0,
         }
     }
 
@@ -1019,8 +1127,7 @@ impl<M: Memory> DbtEngine<M> {
             return Arc::clone(sj);
         }
         let cache = std::mem::take(&mut self.cache);
-        let mut pool = std::mem::take(&mut self.pool);
-        let _ = pool.flush_current();
+        let pool = std::mem::take(&mut self.pool);
         let sj = Arc::new(SharedJit::new(cache, pool));
         self.shared_jit = Some(Arc::clone(&sj));
         sj
@@ -1028,6 +1135,7 @@ impl<M: Memory> DbtEngine<M> {
 
     /// Attaches an existing `SharedJit` instance to this engine (for worker threads).
     pub fn set_shared_jit(&mut self, jit: Arc<SharedJit>) {
+        self.dispatch = ThreadDispatch::default();
         self.shared_jit = Some(jit);
     }
 
@@ -1038,6 +1146,28 @@ impl<M: Memory> DbtEngine<M> {
         } else {
             self.cache.count()
         }
+    }
+
+    /// One-line summary of how blocks leave the JIT (for diagnostics).
+    pub fn stats_summary(&self) -> String {
+        let sb_blocks = self.with_cache_read(|c| c.superblocks.len());
+        let (pool_bytes, pool_pages, span_kb) = match &self.shared_jit {
+            Some(sj) => {
+                let pool = sj.pool.lock().unwrap();
+                let span = pool.rx_span().map(|(a, b)| (b - a) / 1024).unwrap_or(0);
+                (pool.allocated_bytes(), pool.page_count(), span)
+            }
+            None => {
+                let span = self.pool.rx_span().map(|(a, b)| (b - a) / 1024).unwrap_or(0);
+                (self.pool.allocated_bytes(), self.pool.page_count(), span)
+            }
+        };
+        format!(
+            "steps={} direct={} indirect={} svc={} invalid={} sb_entries={} sb_blocks={} pool={}KB/{}p span={}KB",
+            self.stat_steps, self.stat_direct_exits, self.stat_indirect_exits,
+            self.stat_svc_exits, self.stat_invalid_exits, self.stat_superblock_entries,
+            sb_blocks, pool_bytes / 1024, pool_pages, span_kb,
+        )
     }
 
     pub fn futex_manager(&self) -> Option<FutexManager> {
@@ -1056,7 +1186,6 @@ impl<M: Memory> DbtEngine<M> {
         self.syscall_handler.has_pending_clone()
     }
 
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     fn with_cache_read<R>(&self, f: impl FnOnce(&JitCache) -> R) -> R {
         if let Some(sj) = &self.shared_jit {
             let cache = sj.cache.read().unwrap();
@@ -1066,12 +1195,36 @@ impl<M: Memory> DbtEngine<M> {
         }
     }
 
-    fn with_cache_mut<R>(&mut self, f: impl FnOnce(&mut JitCache) -> R) -> R {
+    fn with_cache_and_pool_mut<R>(&mut self, f: impl FnOnce(&mut JitCache, &mut JitPool) -> R) -> R {
         if let Some(sj) = self.shared_jit.clone() {
             let mut cache = sj.cache.write().unwrap();
-            f(&mut cache)
+            let mut pool = sj.pool.lock().unwrap();
+            f(&mut cache, &mut pool)
         } else {
-            f(&mut self.cache)
+            f(&mut self.cache, &mut self.pool)
+        }
+    }
+
+    /// Patch both sides when a shared block becomes executable. A DIRECT exit
+    /// can originate at the end of a chain, so its entry PC need not be the
+    /// source of the branch. Retrying that pair at every exit wastes a write lock.
+    fn link_shared_block(
+        cache: &mut JitCache,
+        pool: &mut JitPool,
+        telemetry: &mut crate::telemetry::TelemetryManager,
+        pc: GuestAddr,
+    ) {
+        if let Some(callers) = cache.incoming_edges.get(&pc).cloned() {
+            for src in callers {
+                Self::chain_blocks_unlocked(cache, pool, telemetry, src, pc);
+            }
+        }
+        if let Some(targets) = cache.outgoing_edges.get(&pc).cloned() {
+            for dst in targets {
+                if dst != pc {
+                    Self::chain_blocks_unlocked(cache, pool, telemetry, pc, dst);
+                }
+            }
         }
     }
 
@@ -1084,10 +1237,9 @@ impl<M: Memory> DbtEngine<M> {
     ) -> bool {
         if let (Some(src_ptr), Some(dst_ptr)) = (cache.peek_ptr(src_addr), cache.peek_ptr(dst_addr)) {
             if let (Some(src_block), Some(dst_block)) = (cache.peek(src_addr), cache.peek(dst_addr)) {
-                if src_block.is_thumb != dst_block.is_thumb {
-                    return false;
-                }
                 let mut patched = false;
+                let mut saw_site = false;
+                let mut mode_mismatch = false;
                 for site in &src_block.patch_sites {
                     let target = match site.target {
                         PatchTarget::Direct(t) => t,
@@ -1095,28 +1247,40 @@ impl<M: Memory> DbtEngine<M> {
                         PatchTarget::BranchFallthrough(t) => t,
                     };
                     if (target.as_u32() & !1) == (dst_addr.as_u32() & !1) {
+                        // The branch's own low bit picks ARM or Thumb for the
+                        // destination, so a Thumb BLX into an ARM block chains fine.
+                        let target_thumb = (target.as_u32() & 1) != 0;
+                        if target_thumb != dst_block.is_thumb {
+                            mode_mismatch = true;
+                            continue;
+                        }
+                        saw_site = true;
                         let src_code = src_ptr.0 as usize + site.byte_offset;
                         let dst_code = dst_ptr.0 as usize + walzer32_emitter_a64::PROLOGUE_BYTE_SIZE;
-                        if let Some(offset_words) = Self::branch_offset_words_in_range(&site.target, src_code, dst_code) {
-                            let success = unsafe {
-                                pool.patch_code(src_ptr.0, site.byte_offset, |slice| {
-                                    match site.target {
-                                        PatchTarget::Direct(_) | PatchTarget::BranchFallthrough(_) => {
-                                            A64Compiler::patch_direct_branch(slice, 0, offset_words);
+                        match Self::branch_offset_words_in_range(&site.target, src_code, dst_code) {
+                            Some(offset_words) => {
+                                let success = unsafe {
+                                    pool.patch_code(src_ptr.0, site.byte_offset, |slice| {
+                                        match site.target {
+                                            PatchTarget::Direct(_) | PatchTarget::BranchFallthrough(_) => {
+                                                A64Compiler::patch_direct_branch(slice, 0, offset_words);
+                                            }
+                                            PatchTarget::BranchTaken { cond, .. } => {
+                                                A64Compiler::patch_cond_branch(slice, 0, cond, offset_words);
+                                            }
                                         }
-                                        PatchTarget::BranchTaken { cond, .. } => {
-                                            A64Compiler::patch_cond_branch(slice, 0, cond, offset_words);
-                                        }
-                                    }
-                                })
-                            };
-                            if success {
-                                telemetry.record_chained_jump();
-                                patched = true;
+                                    })
+                                };
+                                if success {
+                                    telemetry.record_chained_jump();
+                                    patched = true;
+                                }
                             }
+                            None => {}
                         }
                     }
                 }
+                let _ = (saw_site, mode_mismatch);
                 if patched {
                     cache.incoming_edges.entry(dst_addr).or_default().insert(src_addr);
                     let out = cache.outgoing_edges.entry(src_addr).or_default();
@@ -1139,8 +1303,14 @@ impl<M: Memory> DbtEngine<M> {
         if args.nr == nr::ARM_CACHE_FLUSH {
             let start = GuestAddr::new(args.arg0);
             let len = (args.arg1.saturating_sub(args.arg0)) as usize;
-            self.with_cache_mut(|cache| {
-                cache.invalidate_range(start, len);
+            self.with_cache_and_pool_mut(|cache, pool| {
+                cache.invalidate_range_with_pool(start, len, pool)
+            });
+        } else if args.nr == nr::MUNMAP && args.arg1 > 0 {
+            let start = GuestAddr::new(args.arg0);
+            let len = args.arg1 as usize;
+            self.with_cache_and_pool_mut(|cache, pool| {
+                cache.invalidate_range_with_pool(start, len, pool)
             });
         }
         if let Some(exit_code) = self
@@ -1233,9 +1403,9 @@ impl<M: Memory> DbtEngine<M> {
     /// Returns true if the fault was an SMC trap successfully handled; false otherwise.
     pub fn handle_write_fault(&mut self, fault_addr: GuestAddr) -> bool {
         let pfn = fault_addr.as_u32() >> 12;
-        let invalidated = self.with_cache_mut(|cache| {
+        let invalidated = self.with_cache_and_pool_mut(|cache, pool| {
             if cache.is_code_page(pfn) {
-                Some(cache.invalidate_page(pfn))
+                Some(cache.invalidate_page_with_pool(pfn, pool))
             } else {
                 None
             }
@@ -1290,8 +1460,11 @@ impl<M: Memory> DbtEngine<M> {
             for res in results {
                 if cache.peek(res.entry).is_some() && !cache.has_superblock(res.entry) {
                     if let Ok(committed) = pool.commit_block(&res.compiled.code_bytes) {
-                        let _ = pool.flush_current();
+                        if pool.flush_current().is_err() {
+                            continue;
+                        }
                         cache.insert_superblock(res.entry, res.compiled, committed.code_ptr);
+                        Self::link_shared_block(&mut cache, &mut pool, telemetry, res.entry);
                         telemetry.record_tier2_compilation();
                         count += 1;
                     }
@@ -1339,6 +1512,16 @@ impl<M: Memory> DbtEngine<M> {
     /// Sets the dynamic virtual base address for anonymous mmap allocations
     pub fn set_mmap_base(&mut self, base: GuestAddr) {
         self.syscall_handler.set_mmap_base(base);
+    }
+
+    /// Sets the dynamic virtual [base, limit) bounds for anonymous mmap allocations
+    pub fn set_mmap_bounds(&mut self, base: GuestAddr, limit: GuestAddr) {
+        self.syscall_handler.set_mmap_bounds(base, limit);
+    }
+
+    /// Enables and returns the atomic shared mmap cursor for synchronized heap/mmap allocations
+    pub fn enable_shared_mmap(&mut self) -> Option<Arc<AtomicU32>> {
+        self.syscall_handler.enable_shared_mmap()
     }
 
     /// Captures a structured Android Tombstone crash dump from current CPU and memory state
@@ -1419,126 +1602,59 @@ impl<M: Memory> DbtEngine<M> {
     /// On dev-host x86_64, uses the verified interpreter execution engine.
     pub fn step(&mut self) -> Result<EngineStepResult, EngineError> {
         self.last_svc_imm = None;
+        self.stat_steps += 1;
         let pc = self.cpu.pc();
         let is_thumb = self.cpu.is_thumb();
         self.recent_blocks[self.recent_blocks_idx % 64] = pc;
         self.recent_blocks_idx += 1;
 
         // 0. Poll background JIT results and promote completed superblocks
-        self.poll_background_jit();
+        if self.async_jit.is_some() {
+            self.poll_background_jit();
+        }
 
         // 1. JIT Compilation Check (lift, compile, and commit basic block)
-        let (is_cached, mut has_superblock) = if let Some(sj) = &self.shared_jit {
+        #[cfg(target_arch = "aarch64")]
+        let mut host_dispatch = None;
+        let hit = if let Some(sj) = &self.shared_jit {
             let cache = sj.cache.read().unwrap();
-            (cache.peek(pc).is_some(), cache.has_superblock(pc))
+            self.dispatch.lookup(&cache, pc, is_thumb)
+        } else if self.cache.lookup(pc).is_some_and(|b| b.is_thumb == is_thumb) {
+            Some(DispatchHit { code: None, became_hot: self.cache.record_exec(pc), is_superblock: false })
         } else {
-            (self.cache.lookup(pc).is_some(), self.cache.has_superblock(pc))
+            None
         };
 
-        if !is_cached {
-            self.telemetry.record_cache_miss();
-            let start_t = std::time::Instant::now();
-            if let Ok(block) = Lifter::lift_block(&self.mem, pc, is_thumb) {
-                if !block.insts.is_empty() || !matches!(block.exit, walzer32_ir::BlockExit::Invalid(_)) {
-                    let compiled = A64Compiler::compile(&block);
-                    let compile_us = start_t.elapsed().as_micros() as u64;
-                    self.telemetry.record_compilation(compile_us.max(1));
-                    let guest_size = compiled.guest_byte_size;
-                    let last_exit = self.last_direct_exit.take();
-                    let telemetry = &mut self.telemetry;
-                    let shared_mode = self.shared_jit.is_some();
-                    let new_last_exit = if let Some(sj) = self.shared_jit.clone() {
-                        let mut cache = sj.cache.write().unwrap();
-                        let mut pool = sj.pool.lock().unwrap();
-                        Self::commit_and_chain_block(
-                            &mut cache,
-                            &mut pool,
-                            telemetry,
-                            pc,
-                            compiled,
-                            shared_mode,
-                            last_exit,
-                        )
-                    } else {
-                        Self::commit_and_chain_block(
-                            &mut self.cache,
-                            &mut self.pool,
-                            telemetry,
-                            pc,
-                            compiled,
-                            shared_mode,
-                            last_exit,
-                        )
-                    };
-                    self.last_direct_exit = new_last_exit;
-                    self.protect_code_pages_for(pc, guest_size);
+        if let Some(hit) = hit {
+            self.telemetry.record_cache_hit();
+            if hit.is_superblock {
+                self.stat_superblock_entries += 1;
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                host_dispatch = hit.code;
+            }
+            if hit.became_hot && !self.with_cache_read(|cache| cache.has_superblock(pc)) {
+                self.try_promote_block(pc, is_thumb);
+                #[cfg(target_arch = "aarch64")]
+                {
+                    // Re-read the pointer in case the tier-1 block was replaced.
+                    host_dispatch = None;
                 }
             }
         } else {
-            self.telemetry.record_cache_hit();
-            // 1b. Tier-2 JIT Superblock Promotion for hot loops and traces
-            let became_hot = if self.shared_jit.is_some() {
-                let c = self.local_hot_counts.entry(pc).or_insert(0);
-                *c = c.saturating_add(1);
-                *c == JitCache::HOT_THRESHOLD
-            } else {
-                self.cache.record_exec(pc)
-            };
-            if became_hot && !has_superblock {
-                if let Some(jit) = &self.async_jit {
-                    // Offload trace building and optimization to background thread pool
-                    if let Some(code) = crate::async_jit::CodeSnapshot::capture(&self.mem, pc, jit.config().code_window_size) {
-                        jit.enqueue(pc, is_thumb, code);
-                    }
-                } else {
-                    // Synchronous Tier-2 fallback when async JIT is not enabled
-                    if let Ok(mut sb) = TraceBuilder::build_trace(&self.mem, pc, is_thumb) {
-                        if (sb.block_count > 1 || sb.is_loop) && !sb.insts.is_empty() && !matches!(sb.exit, walzer32_ir::BlockExit::Invalid(_)) {
-                            SuperblockOptimizer::optimize(&mut sb);
-                            if !sb.insts.is_empty() {
-                                let compiled = A64Compiler::compile_superblock(&sb);
-                                self.telemetry.record_tier2_compilation();
-                                let telemetry = &mut self.telemetry;
-                                let shared_mode = self.shared_jit.is_some();
-                                let insert_superblock_fn = |cache: &mut JitCache, pool: &mut JitPool| {
-                                    if !cache.has_superblock(pc) {
-                                        if let Ok(committed) = pool.commit_block(&compiled.code_bytes) {
-                                            if shared_mode {
-                                                let _ = pool.flush_current();
-                                            }
-                                            cache.insert_superblock(pc, compiled, committed.code_ptr);
-                                            if let Some(callers) = cache.incoming_edges.get(&pc).cloned() {
-                                                for src in callers {
-                                                    Self::chain_blocks_unlocked(cache, pool, telemetry, src, pc);
-                                                }
-                                            }
-                                        }
-                                    }
-                                };
-                                if let Some(sj) = self.shared_jit.clone() {
-                                    let mut cache = sj.cache.write().unwrap();
-                                    let mut pool = sj.pool.lock().unwrap();
-                                    insert_superblock_fn(&mut cache, &mut pool);
-                                } else {
-                                    insert_superblock_fn(&mut self.cache, &mut self.pool);
-                                }
-                                has_superblock = true;
-                            }
-                        }
-                    }
-                }
-            }
+            self.compile_missing_block(pc, is_thumb);
         }
-        let _ = has_superblock;
 
         // 2. Direct AArch64 execution dispatch if running on ARM64 silicon
         #[cfg(target_arch = "aarch64")]
         {
-            let host_dispatch = self.with_cache_read(|cache| {
+            let host_dispatch = host_dispatch.or_else(|| self.with_cache_read(|cache| {
                 cache
-                    .peek_ptr(pc)
-                    .map(|ptr| (ptr, cache.peek(pc).map(|b| b.inst_count as u64).unwrap_or(1)))
-            });
+                    .peek(pc)
+                    .filter(|b| b.is_thumb == is_thumb)
+                    .and_then(|b| cache.peek_ptr(pc).map(|ptr| (ptr, b.inst_count as u64)))
+            }));
             if let Some((host_ptr, inst_count)) = host_dispatch {
                 // Hardware FPCR sync (FZ: Flush-to-Zero, DN: Default NaN, RMode: Rounding Mode)
                 unsafe {
@@ -1549,12 +1665,8 @@ impl<M: Memory> DbtEngine<M> {
                         std::arch::asm!("msr fpcr, {0}", in(reg) desired, options(nostack, preserves_flags));
                     }
                 }
-                if let Some(sj) = &self.shared_jit {
-                    if let Ok(mut pool) = sj.pool.lock() {
-                        let _ = pool.flush_current();
-                    }
-                } else {
-                    let _ = self.pool.flush_current();
+                if self.shared_jit.is_none() {
+                    self.pool.flush_current().map_err(|e| EngineError::Trap(format!("JIT commit: {e}")))?;
                 }
                 type JitFn = unsafe extern "C" fn(cpu: *mut CpuState, mem_base: *mut u8) -> u64;
                 let jit_fn: JitFn = unsafe { std::mem::transmute(host_ptr.0) };
@@ -1587,12 +1699,13 @@ impl<M: Memory> DbtEngine<M> {
 
                 match exit_reason {
                     walzer32_emitter_a64::EXIT_REASON_DIRECT => {
+                        self.stat_direct_exits += 1;
                         let is_thumb = (exit_payload & 1) != 0;
                         self.cpu.set_thumb(is_thumb);
                         let next_pc = GuestAddr::new(exit_payload & !1);
                         self.cpu.set_pc(next_pc);
                         self.total_insts_executed += inst_count;
-                        if !self.chain_blocks(pc, next_pc) {
+                        if self.shared_jit.is_none() && !self.chain_blocks(pc, next_pc) {
                             self.last_direct_exit = Some((pc, next_pc));
                         } else {
                             self.last_direct_exit = None;
@@ -1600,24 +1713,37 @@ impl<M: Memory> DbtEngine<M> {
                         return Ok(EngineStepResult::Continue);
                     }
                     walzer32_emitter_a64::EXIT_REASON_INDIRECT => {
+                        self.stat_indirect_exits += 1;
                         self.last_direct_exit = None;
                         let is_thumb = (exit_payload & 1) != 0;
                         self.cpu.set_thumb(is_thumb);
-                        self.cpu.set_pc(GuestAddr::new(exit_payload & !1));
+                        let next_pc = GuestAddr::new(exit_payload & !1);
+                        self.cpu.set_pc(next_pc);
                         self.total_insts_executed += inst_count;
                         return Ok(EngineStepResult::Continue);
                     }
                     walzer32_emitter_a64::EXIT_REASON_SVC => {
+                        self.stat_svc_exits += 1;
                         self.last_direct_exit = None;
                         self.total_insts_executed += inst_count;
+                        // The exit stub stores the guest `next_pc` (Thumb bit set for Thumb
+                        // blocks) into CpuState.pc. Generated code never updates CPSR.T, so
+                        // re-derive the mode here before the host dispatches the next step.
+                        let next_raw = self.cpu.pc().as_u32();
+                        self.cpu.set_thumb((next_raw & 1) != 0);
+                        self.cpu.set_pc(GuestAddr::new(next_raw & !1));
                         return self.handle_svc_exit(exit_payload);
                     }
                     walzer32_emitter_a64::EXIT_REASON_BKPT => {
                         self.last_direct_exit = None;
                         self.total_insts_executed += inst_count;
+                        let next_raw = self.cpu.pc().as_u32();
+                        self.cpu.set_thumb((next_raw & 1) != 0);
+                        self.cpu.set_pc(GuestAddr::new(next_raw & !1));
                         return Ok(EngineStepResult::Breakpoint { imm: exit_payload as u16 });
                     }
                     walzer32_emitter_a64::EXIT_REASON_INVALID => {
+                        self.stat_invalid_exits += 1;
                         self.last_direct_exit = None;
                         let is_thumb = (exit_payload & 1) != 0;
                         self.cpu.set_thumb(is_thumb);
@@ -1662,6 +1788,100 @@ impl<M: Memory> DbtEngine<M> {
         }
     }
 
+    #[cold]
+    fn compile_missing_block(&mut self, pc: GuestAddr, is_thumb: bool) {
+        self.telemetry.record_cache_miss();
+        if let Ok(block) = Lifter::lift_block(&self.mem, pc, is_thumb) {
+            if !block.insts.is_empty() || !matches!(block.exit, walzer32_ir::BlockExit::Invalid(_)) {
+                let compiled = A64Compiler::compile(&block);
+                self.telemetry.record_compilation(1);
+                let guest_size = compiled.guest_byte_size;
+                let last_exit = self.last_direct_exit.take();
+                let telemetry = &mut self.telemetry;
+                let shared_mode = self.shared_jit.is_some();
+                let new_last_exit = if let Some(sj) = self.shared_jit.clone() {
+                    let mut cache = sj.cache.write().unwrap();
+                    let mut pool = sj.pool.lock().unwrap();
+                    Self::commit_and_chain_block(
+                        &mut cache,
+                        &mut pool,
+                        telemetry,
+                        pc,
+                        compiled,
+                        shared_mode,
+                        last_exit,
+                    )
+                } else {
+                    Self::commit_and_chain_block(
+                        &mut self.cache,
+                        &mut self.pool,
+                        telemetry,
+                        pc,
+                        compiled,
+                        shared_mode,
+                        last_exit,
+                    )
+                };
+                self.last_direct_exit = new_last_exit;
+                self.protect_code_pages_for(pc, guest_size);
+            }
+        }
+    }
+
+    #[cold]
+    fn try_promote_block(&mut self, pc: GuestAddr, is_thumb: bool) {
+        if let Some(jit) = &self.async_jit {
+            if let Some(code) = crate::async_jit::CodeSnapshot::capture(&self.mem, pc, jit.config().code_window_size) {
+                jit.enqueue(pc, is_thumb, code);
+            }
+            return;
+        }
+
+        let Ok(mut sb) = TraceBuilder::build_trace(&self.mem, pc, is_thumb) else {
+            return;
+        };
+        if (sb.block_count <= 1 && !sb.is_loop) || sb.insts.is_empty()
+            || matches!(sb.exit, walzer32_ir::BlockExit::Invalid(_))
+        {
+            return;
+        }
+        SuperblockOptimizer::optimize(&mut sb);
+        if sb.insts.is_empty() {
+            return;
+        }
+
+        let compiled = A64Compiler::compile_superblock(&sb);
+        let shared = self.shared_jit.is_some();
+        let telemetry = &mut self.telemetry;
+        telemetry.record_tier2_compilation();
+        let publish = |cache: &mut JitCache, pool: &mut JitPool| {
+            if cache.has_superblock(pc) || !cache.peek(pc).is_some_and(|b| b.is_thumb == is_thumb) {
+                return;
+            }
+            let Ok(committed) = pool.commit_block(&compiled.code_bytes) else {
+                return;
+            };
+            if shared && pool.flush_current().is_err() {
+                return;
+            }
+            cache.insert_superblock(pc, compiled, committed.code_ptr);
+            if shared {
+                Self::link_shared_block(cache, pool, telemetry, pc);
+            } else if let Some(callers) = cache.incoming_edges.get(&pc).cloned() {
+                for src in callers {
+                    Self::chain_blocks_unlocked(cache, pool, telemetry, src, pc);
+                }
+            }
+        };
+        if let Some(sj) = &self.shared_jit {
+            let mut cache = sj.cache.write().unwrap();
+            let mut pool = sj.pool.lock().unwrap();
+            publish(&mut cache, &mut pool);
+        } else {
+            publish(&mut self.cache, &mut self.pool);
+        }
+    }
+
     fn commit_and_chain_block(
         cache: &mut JitCache,
         pool: &mut JitPool,
@@ -1675,10 +1895,14 @@ impl<M: Memory> DbtEngine<M> {
             return last_direct_exit;
         }
         if let Ok(committed) = pool.commit_block(&compiled.code_bytes) {
-            if shared_mode {
-                let _ = pool.flush_current();
+            if shared_mode && pool.flush_current().is_err() {
+                return last_direct_exit;
             }
             cache.insert_committed(pc, compiled, committed.code_ptr);
+            if shared_mode {
+                Self::link_shared_block(cache, pool, telemetry, pc);
+                return None;
+            }
 
             let mut prev_chained = false;
             if let Some(callers) = cache.incoming_edges.get(&pc).cloned() {
@@ -1713,7 +1937,7 @@ impl<M: Memory> DbtEngine<M> {
     /// Invalidates all JIT compiled blocks overlapping the given guest virtual address range
     pub fn invalidate_range(&mut self, start: GuestAddr, len: usize) -> usize {
         self.last_direct_exit = None;
-        self.with_cache_mut(|cache| cache.invalidate_range(start, len))
+        self.with_cache_and_pool_mut(|cache, pool| cache.invalidate_range_with_pool(start, len, pool))
     }
 
     /// Flushes and resets the entire JIT code cache
@@ -1722,7 +1946,7 @@ impl<M: Memory> DbtEngine<M> {
         if let Some(jit) = &self.async_jit {
             jit.clear();
         }
-        self.with_cache_mut(|cache| cache.clear());
+        self.with_cache_and_pool_mut(|cache, pool| cache.clear_with_pool(pool));
     }
 
     /// Writes u32 to guest memory with automatic Self-Modifying Code (SMC) cache invalidation
@@ -1796,6 +2020,7 @@ impl<M: Memory> DbtEngine<M> {
 
     /// Runs until the guest application exits or max_steps is reached
     pub fn run(&mut self, max_steps: u64) -> Result<u32, EngineError> {
+        crate::signals::ensure_thread_alt_stack();
         let mut steps = 0;
         while steps < max_steps {
             match self.step()? {
@@ -1840,20 +2065,27 @@ impl<M: Memory + Clone> DbtEngine<M> {
             None
         };
 
+        let parent_vfs = self.syscall_handler.vfs().cloned().unwrap_or_default();
+        let parent_mmap_limit = self.syscall_handler.mmap_limit();
+
+        let mut handler = DefaultSyscallHandler::for_child_thread_with_vfs(
+            futex,
+            clone.child_tid,
+            next_tid,
+            shared_mmap,
+            clear_child_tid,
+            parent_vfs,
+        );
+        handler.mmap_limit = parent_mmap_limit;
+
         let mut child = Self {
             cpu: self.cpu.clone(),
             mem: self.mem.clone(),
             cache: JitCache::new(),
             pool: JitPool::new(),
             shared_jit: Some(shared_jit),
-            local_hot_counts: std::collections::HashMap::new(),
-            syscall_handler: Box::new(DefaultSyscallHandler::for_child_thread(
-                futex,
-                clone.child_tid,
-                next_tid,
-                shared_mmap,
-                clear_child_tid,
-            )),
+            dispatch: ThreadDispatch::default(),
+            syscall_handler: Box::new(handler),
             total_insts_executed: 0,
             telemetry: crate::telemetry::TelemetryManager::new(),
             async_jit: None,
@@ -1862,6 +2094,12 @@ impl<M: Memory + Clone> DbtEngine<M> {
             last_svc_imm: None,
             recent_blocks: [GuestAddr::new(0); 64],
             recent_blocks_idx: 0,
+            stat_steps: 0,
+            stat_direct_exits: 0,
+            stat_indirect_exits: 0,
+            stat_svc_exits: 0,
+            stat_invalid_exits: 0,
+            stat_superblock_entries: 0,
         };
         child.cpu.set_reg(Reg::R0, 0);
         if clone.child_stack != 0 {
@@ -1895,6 +2133,8 @@ impl<M: Memory + Clone> DbtEngine<M> {
             .next_tid_counter()
             .unwrap_or_else(|| Arc::new(AtomicU32::new(tid.saturating_add(1))));
         let shared_mmap = self.syscall_handler.enable_shared_mmap();
+        let parent_vfs = self.syscall_handler.vfs().cloned().unwrap_or_default();
+        let parent_mmap_limit = self.syscall_handler.mmap_limit();
 
         let mut cpu = CpuState::new();
         cpu.fpscr = self.cpu.fpscr;
@@ -1905,20 +2145,24 @@ impl<M: Memory + Clone> DbtEngine<M> {
         cpu.set_thumb((entry_pc & 1) != 0);
         cpu.set_pc(GuestAddr::new(entry_pc & !1));
 
+        let mut handler = DefaultSyscallHandler::for_child_thread_with_vfs(
+            futex,
+            tid,
+            next_tid,
+            shared_mmap,
+            None,
+            parent_vfs,
+        );
+        handler.mmap_limit = parent_mmap_limit;
+
         Self {
             cpu,
             mem: self.mem.clone(),
             cache: JitCache::new(),
             pool: JitPool::new(),
             shared_jit: Some(shared_jit),
-            local_hot_counts: std::collections::HashMap::new(),
-            syscall_handler: Box::new(DefaultSyscallHandler::for_child_thread(
-                futex,
-                tid,
-                next_tid,
-                shared_mmap,
-                None,
-            )),
+            dispatch: ThreadDispatch::default(),
+            syscall_handler: Box::new(handler),
             total_insts_executed: 0,
             telemetry: crate::telemetry::TelemetryManager::new(),
             async_jit: None,
@@ -1927,6 +2171,12 @@ impl<M: Memory + Clone> DbtEngine<M> {
             last_svc_imm: None,
             recent_blocks: [GuestAddr::new(0); 64],
             recent_blocks_idx: 0,
+            stat_steps: 0,
+            stat_direct_exits: 0,
+            stat_indirect_exits: 0,
+            stat_svc_exits: 0,
+            stat_invalid_exits: 0,
+            stat_superblock_entries: 0,
         }
     }
 }
