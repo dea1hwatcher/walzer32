@@ -11,3 +11,6 @@ android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+
+# Agent workspace memory
+.workbuddy-ai/
