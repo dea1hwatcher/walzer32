@@ -288,3 +288,26 @@ fn array_layout_and_non_music_calls_are_not_forwarded() {
     assert_eq!(cpu.reg(Reg::R0), 0);
     assert!(music.take().is_empty());
 }
+
+#[test]
+fn set_animation_interval_updates_frame_interval() {
+    let (mut jni, mut mem, mut cpu, _music) = setup();
+    let (class, mid) = class_and_method(
+        &mut jni,
+        &mut cpu,
+        &mut mem,
+        "org/cocos2dx/lib/Cocos2dxRenderer",
+        "setAnimationInterval",
+        "(D)V",
+    );
+    let ap = STACK - 4;
+    let seconds = 1.0f64 / 30.0;
+    let ns = (seconds * 1e9).round() as u64;
+    let bits = seconds.to_bits();
+    write_va_list(&mut mem, ap, &[0, bits as u32, (bits >> 32) as u32]);
+    cpu.set_reg(Reg::R1, class);
+    cpu.set_reg(Reg::R2, mid);
+    cpu.set_reg(Reg::R3, ap);
+    jni.handle_svc(JNI_SVC_MAGIC | jni_idx::CALL_STATIC_VOID_METHOD_V, &mut cpu, &mut mem).unwrap();
+    assert_eq!(walzer32_bridge::frame_interval_ns(), ns);
+}

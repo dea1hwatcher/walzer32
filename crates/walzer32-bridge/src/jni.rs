@@ -35,6 +35,16 @@ pub trait HostMusic: Send + Sync {
     fn is_playing(&self) -> bool;
 }
 
+/// Frame interval requested by the guest through
+/// `Cocos2dxRenderer.setAnimationInterval(double)`, in nanoseconds.
+/// Defaults to 1/60 s until the guest changes it.
+static FRAME_INTERVAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(16_666_667);
+
+/// Frame interval requested by the guest in nanoseconds (default 1/60 s).
+pub fn frame_interval_ns() -> u64 {
+    FRAME_INTERVAL_NS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StaticArgLayout {
     Registers,
@@ -761,6 +771,34 @@ impl JniBridge {
         Ok(true)
     }
 
+    /// Captures `org.cocos2dx.lib.Cocos2dxRenderer.setAnimationInterval(double)`
+    /// so the runtime can pace frames at the interval the game asked for.
+    fn dispatch_frame_interval(
+        &mut self,
+        layout: StaticArgLayout,
+        cpu: &mut walzer32_core::CpuState,
+        mem: &mut impl Memory,
+    ) -> Result<bool, MemoryError> {
+        let method_id = cpu.reg(Reg::R2);
+        let Some(desc) = self.methods.get(&method_id) else {
+            return Ok(false);
+        };
+        if desc.name != "setAnimationInterval"
+            || self.class_name_for_handle(desc.class_handle) != Some("org/cocos2dx/lib/Cocos2dxRenderer")
+        {
+            return Ok(false);
+        }
+        let signature = desc.signature.clone();
+        let args = Self::read_static_args(layout, &signature, cpu, mem)?;
+        if let Some(StaticArg::Double(seconds)) = args.first() {
+            let ns = (*seconds * 1e9).round();
+            if ns.is_finite() && ns >= 1_000_000.0 && ns <= 1_000_000_000.0 {
+                FRAME_INTERVAL_NS.store(ns as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        Ok(true)
+    }
+
     fn handle_jni_call(
         &mut self,
         func_idx: u32,
@@ -934,7 +972,9 @@ impl JniBridge {
             | jni_idx::CALL_STATIC_VOID_METHOD_V
             | jni_idx::CALL_STATIC_VOID_METHOD_A => {
                 let layout = static_arg_layout(func_idx);
-                if !self.dispatch_host_music(layout, cpu, mem)? {
+                if !self.dispatch_host_music(layout, cpu, mem)?
+                    && !self.dispatch_frame_interval(layout, cpu, mem)?
+                {
                     cpu.set_reg(Reg::R0, 0);
                 }
             }

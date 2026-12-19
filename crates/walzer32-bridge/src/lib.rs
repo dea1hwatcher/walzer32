@@ -57,8 +57,8 @@ pub use gles::{
 };
 pub use host::{ArgMarshaller, HostBridge, RawFnPtr};
 pub use jni::{
-    jni_idx, vm_idx, AudioTrackConfig, AudioTrackEvent, DirectBufferInfo, FieldDescriptor,
-    HostMusic, JniBridge, JniValue, MethodDescriptor, PendingNativeRegistration,
+    frame_interval_ns, jni_idx, vm_idx, AudioTrackConfig, AudioTrackEvent, DirectBufferInfo,
+    FieldDescriptor, HostMusic, JniBridge, JniValue, MethodDescriptor, PendingNativeRegistration,
     RegisteredNativeMethod, JNI_ERR, JNI_FALSE, JNI_OK, JNI_SVC_MAGIC, JNI_TRUE,
     JNI_VERSION_1_1, JNI_VERSION_1_2, JNI_VERSION_1_4, JNI_VERSION_1_6,
 };
