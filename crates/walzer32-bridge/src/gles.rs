@@ -5,6 +5,32 @@ use walzer32_core::{GuestAddr, Memory, MemoryError, Reg};
 use walzer32_elf::SymbolResolver;
 use crate::host::{HostBridge, RawFnPtr};
 
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn __android_log_print(
+        prio: std::os::raw::c_int,
+        tag: *const std::os::raw::c_char,
+        fmt: *const std::os::raw::c_char,
+        ...
+    ) -> std::os::raw::c_int;
+}
+
+fn log_gles_warn(msg: &str) {
+    #[cfg(target_os = "android")]
+    unsafe {
+        if let Ok(c_msg) = CString::new(msg.replace('\0', " ")) {
+            __android_log_print(
+                5,
+                b"Walzer32GLES\0".as_ptr() as *const c_char,
+                b"%s\0".as_ptr() as *const c_char,
+                c_msg.as_ptr(),
+            );
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    eprintln!("[Walzer32GLES] {}", msg);
+}
+
 pub const GLES_SVC_MAGIC: u32 = 0xE60000; // 'G' << 16
 
 // EGL Constants
@@ -372,11 +398,12 @@ impl GlesFuncId {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrawCallRecord {
     pub mode: u32,
     pub first: i32,
     pub count: i32,
+    pub texture: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,6 +485,7 @@ pub struct GlesBridge {
     pub stub_base: GuestAddr,
     pub symbol_table: HashMap<String, GuestAddr>,
     pub string_heap: GuestAddr,
+    pub string_heap_limit: GuestAddr,
 
     // Execution statistics & state
     pub draw_calls: Vec<DrawCallRecord>,
@@ -486,6 +514,7 @@ pub struct GlesBridge {
     pub matrix_mode: u32,
     pub client_states: u32,
     pub client_active_texture: u32,
+    pub current_texture_2d: u32,
 
     // Hardware Android host bridge & 64-bit handle translation
     pub host: HostBridge,
@@ -508,6 +537,7 @@ impl GlesBridge {
             stub_base,
             symbol_table: HashMap::new(),
             string_heap,
+            string_heap_limit: string_heap.add(0x10_0000),
             draw_calls: Vec::with_capacity(64),
             total_draw_calls: 0,
             clear_color: [0.0; 4],
@@ -529,6 +559,7 @@ impl GlesBridge {
             matrix_mode: 0x1700, // GL_MODELVIEW
             client_states: 0,
             client_active_texture: 0x84C0, // GL_TEXTURE0
+            current_texture_2d: 0,
             host: HostBridge::new(),
             host_window_ptr: 0,
             host_egl_handles: HashMap::new(),
@@ -615,15 +646,21 @@ impl GlesBridge {
     }
 
     fn alloc_guest_string(&mut self, mem: &mut impl Memory, bytes_with_nul: &[u8]) -> Result<u32, MemoryError> {
-        let addr = self.string_heap;
-        mem.write_bytes(addr, bytes_with_nul)?;
-        let len = if bytes_with_nul.ends_with(&[0]) {
+        let needed = if bytes_with_nul.ends_with(&[0]) {
             bytes_with_nul.len() as u32
         } else {
-            mem.write_u8(addr.add(bytes_with_nul.len() as u32), 0)?;
             bytes_with_nul.len() as u32 + 1
         };
-        self.string_heap = addr.add((len + 3) & !3);
+        let aligned = (needed + 3) & !3;
+        if self.string_heap.add(aligned) > self.string_heap_limit {
+            return Ok(0);
+        }
+        let addr = self.string_heap;
+        mem.write_bytes(addr, bytes_with_nul)?;
+        if !bytes_with_nul.ends_with(&[0]) {
+            mem.write_u8(addr.add(bytes_with_nul.len() as u32), 0)?;
+        }
+        self.string_heap = addr.add(aligned);
         Ok(addr.as_u32())
     }
 
@@ -1010,6 +1047,15 @@ impl GlesBridge {
         #[cfg(target_os = "android")]
         if self.try_handle_android(func_id, cpu, mem)? {
             return Ok(true);
+        } else {
+            static STUB_WARN_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if STUB_WARN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                log_gles_warn(&format!(
+                    "GLES stub fallback hit for {:?} (host_avail={})",
+                    func_id,
+                    HostBridge::available()
+                ));
+            }
         }
 
         match func_id {
@@ -1354,6 +1400,12 @@ impl GlesBridge {
                 let y = cpu.reg(Reg::R1) as i32;
                 let w = cpu.reg(Reg::R2) as i32;
                 let h = cpu.reg(Reg::R3) as i32;
+                if w <= 0 || h <= 0 {
+                    log_gles_warn(&format!(
+                        "glViewport({}, {}, {}, {}) from pc=0x{:08x} lr=0x{:08x} sp=0x{:08x}",
+                        x, y, w, h, cpu.pc().as_u32(), cpu.lr(), cpu.sp()
+                    ));
+                }
                 self.viewport = [x, y, w, h];
             }
             GlesFuncId::GlEnable | GlesFuncId::GlDisable => {}
@@ -1587,7 +1639,7 @@ impl GlesBridge {
                 if self.draw_calls.len() >= 64 {
                     self.draw_calls.remove(0);
                 }
-                self.draw_calls.push(DrawCallRecord { mode, first, count });
+                self.draw_calls.push(DrawCallRecord { mode, first, count, texture: self.current_texture_2d });
             }
             GlesFuncId::GlDrawElements => {
                 let mode = cpu.reg(Reg::R0);
@@ -1596,12 +1648,16 @@ impl GlesBridge {
                 if self.draw_calls.len() >= 64 {
                     self.draw_calls.remove(0);
                 }
-                self.draw_calls.push(DrawCallRecord { mode, first: 0, count });
+                self.draw_calls.push(DrawCallRecord { mode, first: 0, count, texture: self.current_texture_2d });
             }
 
             // --- GLES Queries & Errors ---
             GlesFuncId::GlGetString => {
                 let name = cpu.reg(Reg::R0);
+                if let Some(&cached) = self.host_gl_strings.get(&name) {
+                    cpu.set_reg(Reg::R0, cached);
+                    return Ok(true);
+                }
                 let string_val = match name {
                     GL_VENDOR => "Walzer32 / Google DeepMind\0",
                     GL_RENDERER => "Walzer32 Adreno/Mali Passthrough Engine\0",
@@ -1612,6 +1668,9 @@ impl GlesBridge {
                 };
 
                 let addr = self.alloc_guest_string(mem, string_val.as_bytes())?;
+                if addr != 0 {
+                    self.host_gl_strings.insert(name, addr);
+                }
                 cpu.set_reg(Reg::R0, addr);
             }
             GlesFuncId::GlGetAttribLocation => {
@@ -1802,6 +1861,7 @@ impl GlesBridge {
         macro_rules! resolve_host {
             ($sym:literal, $ty:ty) => {{
                 let Some(fp) = self.host.resolve($sym) else {
+                    log_gles_warn(&format!("resolve_host({}) returned None!", $sym));
                     return Ok(false);
                 };
                 unsafe { std::mem::transmute::<RawFnPtr, $ty>(fp) }
@@ -2229,6 +2289,12 @@ impl GlesBridge {
                 let y = cpu.reg(Reg::R1) as i32;
                 let w = cpu.reg(Reg::R2) as i32;
                 let h = cpu.reg(Reg::R3) as i32;
+                if w <= 0 || h <= 0 {
+                    log_gles_warn(&format!(
+                        "glViewport({}, {}, {}, {}) from pc=0x{:08x} lr=0x{:08x} sp=0x{:08x}",
+                        x, y, w, h, cpu.pc().as_u32(), cpu.lr(), cpu.sp()
+                    ));
+                }
                 self.viewport = [x, y, w, h];
                 f(x, y, w, h);
                 Ok(true)
@@ -2451,12 +2517,44 @@ impl GlesBridge {
                 let mode = cpu.reg(Reg::R0);
                 let first = cpu.reg(Reg::R1) as i32;
                 let count = cpu.reg(Reg::R2) as i32;
+                if self.total_draw_calls < 12 {
+                    let mut col = [0.0f32; 4];
+                    let mut mv = [0.0f32; 16];
+                    if let Some(fp) = self.host.resolve("glGetFloatv") {
+                        let gf: extern "C" fn(u32, *mut f32) = unsafe { std::mem::transmute(fp) };
+                        gf(0x0B00, col.as_mut_ptr());
+                        gf(0x0BA6, mv.as_mut_ptr());
+                    }
+                    let tex2d = self.host.resolve("glIsEnabled").map(|fp| {
+                        let ge: extern "C" fn(u32) -> u8 = unsafe { std::mem::transmute(fp) };
+                        ge(0x0DE1)
+                    }).unwrap_or(9);
+                    let blend = self.host.resolve("glIsEnabled").map(|fp| {
+                        let ge: extern "C" fn(u32) -> u8 = unsafe { std::mem::transmute(fp) };
+                        ge(0x0BE2)
+                    }).unwrap_or(9);
+                    log_gles_warn(&format!(
+                        "pre-DrawArrays#{}: tex={}, tex2d={}, blend={}, col={:.2?}, mv_t=({:.1},{:.1},{:.1}) mv_s=({:.2},{:.2})",
+                        self.total_draw_calls, self.current_texture_2d, tex2d, blend, col, mv[12], mv[13], mv[14], mv[0], mv[5]
+                    ));
+                }
                 f(mode, first, count);
+                if self.total_draw_calls < 12 {
+                    let err_after = self
+                        .host
+                        .resolve("glGetError")
+                        .map(|fp| unsafe { std::mem::transmute::<RawFnPtr, extern "C" fn() -> u32>(fp)() })
+                        .unwrap_or(0xFFFF);
+                    log_gles_warn(&format!(
+                        "glDrawArrays#{}(mode=0x{:04x}, first={}, count={}, tex={}, client_states=0x{:08x}) -> err=0x{:04x}",
+                        self.total_draw_calls, mode, first, count, self.current_texture_2d, self.client_states, err_after
+                    ));
+                }
                 self.total_draw_calls += 1;
                 if self.draw_calls.len() >= 64 {
                     self.draw_calls.remove(0);
                 }
-                self.draw_calls.push(DrawCallRecord { mode, first, count });
+                self.draw_calls.push(DrawCallRecord { mode, first, count, texture: self.current_texture_2d });
                 Ok(true)
             }
             GlesFuncId::GlDrawElements => {
@@ -2471,12 +2569,44 @@ impl GlesBridge {
                 } else {
                     Self::guest_ptr_const(mem, indices_val)
                 };
+                if self.total_draw_calls < 12 {
+                    let mut col = [0.0f32; 4];
+                    let mut mv = [0.0f32; 16];
+                    if let Some(fp) = self.host.resolve("glGetFloatv") {
+                        let gf: extern "C" fn(u32, *mut f32) = unsafe { std::mem::transmute(fp) };
+                        gf(0x0B00, col.as_mut_ptr());
+                        gf(0x0BA6, mv.as_mut_ptr());
+                    }
+                    let tex2d = self.host.resolve("glIsEnabled").map(|fp| {
+                        let ge: extern "C" fn(u32) -> u8 = unsafe { std::mem::transmute(fp) };
+                        ge(0x0DE1)
+                    }).unwrap_or(9);
+                    let mut idxs = [0u16; 6];
+                    for ii in 0..6u32 {
+                        idxs[ii as usize] = mem.read_u16(GuestAddr::new(indices_val + ii * 2)).unwrap_or(0);
+                    }
+                    log_gles_warn(&format!(
+                        "pre-DrawElements#{}: tex={}, tex2d={}, col={:.2?}, mv_t=({:.1},{:.1},{:.1}), idxs={:?}",
+                        self.total_draw_calls, self.current_texture_2d, tex2d, col, mv[12], mv[13], mv[14], idxs
+                    ));
+                }
                 f(mode, count, ty, host_indices);
+                if self.total_draw_calls < 12 {
+                    let err_after = self
+                        .host
+                        .resolve("glGetError")
+                        .map(|fp| unsafe { std::mem::transmute::<RawFnPtr, extern "C" fn() -> u32>(fp)() })
+                        .unwrap_or(0xFFFF);
+                    log_gles_warn(&format!(
+                        "glDrawElements#{}(mode=0x{:04x}, count={}, ty=0x{:04x}, idx=0x{:08x}, tex={}, cs=0x{:08x}) -> err=0x{:04x}",
+                        self.total_draw_calls, mode, count, ty, indices_val, self.current_texture_2d, self.client_states, err_after
+                    ));
+                }
                 self.total_draw_calls += 1;
                 if self.draw_calls.len() >= 64 {
                     self.draw_calls.remove(0);
                 }
-                self.draw_calls.push(DrawCallRecord { mode, first: 0, count });
+                self.draw_calls.push(DrawCallRecord { mode, first: 0, count, texture: self.current_texture_2d });
                 Ok(true)
             }
 
@@ -2493,7 +2623,12 @@ impl GlesBridge {
             }
             GlesFuncId::GlBindTexture => {
                 let f = resolve_host!("glBindTexture", extern "C" fn(u32, u32));
-                f(cpu.reg(Reg::R0), cpu.reg(Reg::R1));
+                let target = cpu.reg(Reg::R0);
+                let tex = cpu.reg(Reg::R1);
+                if target == 0x0DE1 { // GL_TEXTURE_2D
+                    self.current_texture_2d = tex;
+                }
+                f(target, tex);
                 Ok(true)
             }
             GlesFuncId::GlTexImage2D => {
@@ -2512,7 +2647,58 @@ impl GlesBridge {
                 let pixel_type = mem.read_u32(sp.add(12))?;
                 let pixels_addr = mem.read_u32(sp.add(16))?;
                 let pixels = Self::guest_ptr_const(mem, pixels_addr);
+                static TEX_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n_tex = TEX_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 f(target, level, internal_format, width, height, border, format, pixel_type, pixels);
+                if n_tex < 20 {
+                    let mut sample = [0u8; 8];
+                    let mut center = [0u8; 4];
+                    let mut nonzero_rgb = 0usize;
+                    let mut nonzero_a = 0usize;
+                    let mut first_nz = (0usize, [0u8; 4]);
+                    if pixels_addr != 0 && width > 0 && height > 0 {
+                        let _ = mem.read_bytes(GuestAddr::new(pixels_addr), &mut sample);
+                        let bpp = match (format, pixel_type) {
+                            (_, 0x8033 | 0x8034 | 0x8363) => 2usize,
+                            (0x1907, 0x1401) => 3usize,
+                            (0x1908, 0x1401) => 4usize,
+                            (0x1906 | 0x1909, 0x1401) => 1usize,
+                            _ => 4usize,
+                        };
+                        let total = (width as usize) * (height as usize) * bpp;
+                        let mut full = vec![0u8; total.min(4 * 1024 * 1024)];
+                        if mem.read_bytes(GuestAddr::new(pixels_addr), &mut full).is_ok() {
+                            if bpp == 4 {
+                                let c_off = ((height as usize / 2) * (width as usize) + (width as usize / 2)) * 4;
+                                if c_off + 4 <= full.len() {
+                                    center.copy_from_slice(&full[c_off..c_off + 4]);
+                                }
+                                for (pi, px) in full.chunks_exact(4).enumerate() {
+                                    if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                                        nonzero_rgb += 1;
+                                        if first_nz.0 == 0 && (px[0] != 0 || px[1] != 0 || px[2] != 0 || px[3] != 0) {
+                                            first_nz = (pi + 1, [px[0], px[1], px[2], px[3]]);
+                                        }
+                                    }
+                                    if px[3] != 0 { nonzero_a += 1; }
+                                }
+                            } else {
+                                for &b in &full {
+                                    if b != 0 { nonzero_rgb += 1; }
+                                }
+                            }
+                        }
+                    }
+                    let err_after = self
+                        .host
+                        .resolve("glGetError")
+                        .map(|fp| unsafe { std::mem::transmute::<RawFnPtr, extern "C" fn() -> u32>(fp)() })
+                        .unwrap_or(0xFFFF);
+                    log_gles_warn(&format!(
+                        "glTexImage2D(tex={}, {}x{}, fmt=0x{:x}, type=0x{:x}, ptr=0x{:08x}, center={:?}, nz_rgb={}, nz_a={}, first_nz=@{}:{:?}, s={:02x?}) -> err=0x{:04x}",
+                        self.current_texture_2d, width, height, format, pixel_type, pixels_addr, center, nonzero_rgb, nonzero_a, first_nz.0, first_nz.1, sample, err_after
+                    ));
+                }
                 Ok(true)
             }
             GlesFuncId::GlTexParameteri => {
@@ -2769,6 +2955,13 @@ impl GlesBridge {
                 let sp = GuestAddr::new(cpu.sp());
                 let znear = f32::from_bits(mem.read_u32(sp)?);
                 let zfar = f32::from_bits(mem.read_u32(sp.add(4))?);
+                static ORTHO_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if ORTHO_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                    log_gles_warn(&format!(
+                        "glOrthof(l={}, r={}, b={}, t={}, zn={}, zf={})",
+                        left, right, bottom, top, znear, zfar
+                    ));
+                }
                 f(left, right, bottom, top, znear, zfar);
                 Ok(true)
             }
@@ -2781,6 +2974,13 @@ impl GlesBridge {
                 let sp = GuestAddr::new(cpu.sp());
                 let znear = f32::from_bits(mem.read_u32(sp)?);
                 let zfar = f32::from_bits(mem.read_u32(sp.add(4))?);
+                static FRUSTUM_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if FRUSTUM_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                    log_gles_warn(&format!(
+                        "glFrustumf(l={}, r={}, b={}, t={}, zn={}, zf={})",
+                        left, right, bottom, top, znear, zfar
+                    ));
+                }
                 f(left, right, bottom, top, znear, zfar);
                 Ok(true)
             }
@@ -2835,6 +3035,57 @@ impl GlesBridge {
                 } else {
                     Self::guest_ptr_const(mem, pointer_val)
                 };
+                if self.total_draw_calls < 12 && bound_vbo == 0 && pointer_val != 0 {
+                    let step = if stride > 0 { stride as u32 } else { (size.max(1) as u32) * 4 };
+                    let mut verts = Vec::new();
+                    for vi in 0..4u32 {
+                        let base = pointer_val.wrapping_add(vi * step);
+                        if ty == 0x1406 {
+                            let x = f32::from_bits(mem.read_u32(GuestAddr::new(base)).unwrap_or(0));
+                            let y = f32::from_bits(mem.read_u32(GuestAddr::new(base + 4)).unwrap_or(0));
+                            let z = if size >= 3 {
+                                f32::from_bits(mem.read_u32(GuestAddr::new(base + 8)).unwrap_or(0))
+                            } else {
+                                0.0
+                            };
+                            let extra = if step >= 24 {
+                                let col = mem.read_u32(GuestAddr::new(base + 12)).unwrap_or(0);
+                                let u = f32::from_bits(mem.read_u32(GuestAddr::new(base + 16)).unwrap_or(0));
+                                let v = f32::from_bits(mem.read_u32(GuestAddr::new(base + 20)).unwrap_or(0));
+                                format!(" c=0x{:08x} uv=({:.2},{:.2})", col, u, v)
+                            } else {
+                                String::new()
+                            };
+                            verts.push(format!("({:.1},{:.1},{:.1}{})", x, y, z, extra));
+                        } else if ty == 0x1402 {
+                            let x = mem.read_u32(GuestAddr::new(base)).unwrap_or(0) as i32 as i16;
+                            let y = (mem.read_u32(GuestAddr::new(base)).unwrap_or(0) >> 16) as i16;
+                            verts.push(format!("s({},{})", x, y));
+                        }
+                    }
+                    let mut obj_info = String::new();
+                    if (pointer_val & 0xFFF) == 0x154 {
+                        let obj = pointer_val - 0x154;
+                        let isa = mem.read_u32(GuestAddr::new(obj)).unwrap_or(0);
+                        let name_ptr = if isa != 0 { mem.read_u32(GuestAddr::new(isa + 8)).unwrap_or(0) } else { 0 };
+                        let mut cname = String::new();
+                        if name_ptr != 0 {
+                            for i in 0..32 {
+                                if let Ok(b) = mem.read_u8(GuestAddr::new(name_ptr + i)) {
+                                    if b == 0 { break; }
+                                    cname.push(b as char);
+                                }
+                            }
+                        }
+                        let peer = mem.read_u32(GuestAddr::new(pointer_val + 4)).unwrap_or(0);
+                        let peer_isa = if peer > 0x70000000 && peer < 0x80000000 { mem.read_u32(GuestAddr::new(peer)).unwrap_or(0) } else { 0 };
+                        obj_info = format!(" obj=0x{:08x}({}) peer=0x{:08x}(isa=0x{:08x})", obj, cname, peer, peer_isa);
+                    }
+                    log_gles_warn(&format!(
+                        "glVertexPointer(sz={}, ty=0x{:x}, stride={}, ptr=0x{:08x}){} v0..3=[{}]",
+                        size, ty, stride, pointer_val, obj_info, verts.join(", ")
+                    ));
+                }
                 f(size, ty, stride, host_pointer);
                 Ok(true)
             }
@@ -2973,7 +3224,20 @@ impl GlesBridge {
                 let image_size = mem.read_u32(sp.add(8))? as i32;
                 let data_addr = mem.read_u32(sp.add(12))?;
                 let ptr = Self::guest_ptr_const(mem, data_addr);
+                static CTEX_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let nc = CTEX_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 f(target, level, internalformat, width, height, border, image_size, ptr);
+                if nc < 20 {
+                    let err_after = self
+                        .host
+                        .resolve("glGetError")
+                        .map(|fp| unsafe { std::mem::transmute::<RawFnPtr, extern "C" fn() -> u32>(fp)() })
+                        .unwrap_or(0xFFFF);
+                    log_gles_warn(&format!(
+                        "glCompressedTexImage2D(tex={}, ifmt=0x{:x}, {}x{}, sz={}, ptr=0x{:08x}) -> err=0x{:04x}",
+                        self.current_texture_2d, internalformat, width, height, image_size, data_addr, err_after
+                    ));
+                }
                 Ok(true)
             }
             GlesFuncId::GlGenerateMipmap => {

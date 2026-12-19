@@ -244,3 +244,36 @@ fn test_hardware_buffer_lock_planes() {
     call_bionic(&mut bridge, BionicFuncId::AHardwareBufferUnlock, &mut cpu, &mut mem).unwrap();
     assert_eq!(cpu.reg(Reg::R0), 0);
 }
+
+#[test]
+fn test_bionic_hardware_buffer_release_reuses_guest_heap() {
+    let (mut bridge, mut mem, mut cpu) = setup();
+    let desc_addr = GuestAddr::new(HEAP_START + 0x0010_0000);
+    mem.write_u32(desc_addr, 32).unwrap();
+    mem.write_u32(desc_addr.add(4), 32).unwrap();
+    mem.write_u32(desc_addr.add(8), 1).unwrap();
+    mem.write_u32(desc_addr.add(12), 1).unwrap(); // RGBA_8888 (4096 bytes)
+    mem.write_u32(desc_addr.add(16), 3).unwrap();
+    mem.write_u32(desc_addr.add(20), 0).unwrap();
+
+    let out_buf_ptr = GuestAddr::new(HEAP_START + 0x0010_0100);
+    cpu.set_reg(Reg::R0, desc_addr.as_u32());
+    cpu.set_reg(Reg::R1, out_buf_ptr.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::AHardwareBufferAllocate, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    let h1 = mem.read_u32(out_buf_ptr).unwrap();
+    let addr1 = bridge.hw_buffers.get(&h1).unwrap().data_addr;
+
+    cpu.set_reg(Reg::R0, h1);
+    call_bionic(&mut bridge, BionicFuncId::AHardwareBufferRelease, &mut cpu, &mut mem).unwrap();
+    assert!(!bridge.hw_buffers.contains_key(&h1));
+
+    cpu.set_reg(Reg::R0, desc_addr.as_u32());
+    cpu.set_reg(Reg::R1, out_buf_ptr.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::AHardwareBufferAllocate, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    let h2 = mem.read_u32(out_buf_ptr).unwrap();
+    let addr2 = bridge.hw_buffers.get(&h2).unwrap().data_addr;
+
+    assert_eq!(addr2, addr1, "Bionic AHardwareBuffer_release must free block back to allocator");
+}

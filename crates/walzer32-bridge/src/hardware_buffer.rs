@@ -70,6 +70,7 @@ pub struct HardwareBufferBridge {
     pub stub_base: GuestAddr,
     pub heap_current: GuestAddr,
     pub heap_limit: GuestAddr,
+    pub free_blocks: Vec<(GuestAddr, usize)>,
     symbol_table: HashMap<String, GuestAddr>,
     pub buffers: HashMap<u32, HardwareBufferEntry>,
     next_handle: u32,
@@ -82,6 +83,7 @@ impl HardwareBufferBridge {
             stub_base,
             heap_current: heap_start,
             heap_limit: heap_start.add(heap_size),
+            free_blocks: Vec::new(),
             symbol_table: HashMap::new(),
             buffers: HashMap::new(),
             next_handle: 0xB000_0001,
@@ -174,13 +176,22 @@ impl HardwareBufferBridge {
                 let byte_size = (stride * height * bpp * layers) as usize;
 
                 let align_size = (byte_size + 15) & !15;
-                if self.heap_current.add(align_size as u32) > self.heap_limit {
-                    cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
-                    return Ok(true);
-                }
-
-                let backing_addr = self.heap_current;
-                self.heap_current = self.heap_current.add(align_size as u32);
+                let backing_addr = if let Some(idx) = self.free_blocks.iter().position(|&(_, sz)| sz >= align_size) {
+                    let (addr, blk_sz) = self.free_blocks.swap_remove(idx);
+                    let leftover = blk_sz - align_size;
+                    if leftover >= 64 {
+                        self.free_blocks.push((addr.add(align_size as u32), leftover));
+                    }
+                    addr
+                } else {
+                    if self.heap_current.add(align_size as u32) > self.heap_limit {
+                        cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
+                        return Ok(true);
+                    }
+                    let addr = self.heap_current;
+                    self.heap_current = self.heap_current.add(align_size as u32);
+                    addr
+                };
                 self.total_allocated_bytes += byte_size as u64;
 
                 // Zero out allocated backing memory
@@ -226,13 +237,18 @@ impl HardwareBufferBridge {
             }
             HardwareBufferFuncId::Release => {
                 let handle = cpu.reg(Reg::R0);
+                let mut released = None;
                 if let Some(buf) = self.buffers.get_mut(&handle) {
                     if buf.ref_count > 0 {
                         buf.ref_count -= 1;
                     }
                     if buf.ref_count == 0 {
-                        self.buffers.remove(&handle);
+                        released = Some((buf.backing_addr, (buf.byte_size + 15) & !15));
                     }
+                }
+                if let Some((addr, sz)) = released {
+                    self.buffers.remove(&handle);
+                    self.free_blocks.push((addr, sz));
                 }
                 cpu.set_reg(Reg::R0, 0);
             }
