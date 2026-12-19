@@ -1,6 +1,8 @@
 use std::ffi::c_void;
 #[cfg(target_os = "android")]
 mod background_music;
+#[cfg(target_os = "android")]
+mod frame_pacing;
 #[cfg(all(target_os = "android", feature = "systemless"))]
 mod text_bitmap;
 use walzer32_bridge::{KeyEvent, TouchEvent};
@@ -1801,8 +1803,25 @@ pub unsafe extern "C" fn Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeRender(
 ) {
     static FRAME_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let f = FRAME_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "android")]
+    let frame_entry_us = frame_pacing::frame_begin();
     if let Ok(mut guard) = get_or_init_session() {
         if let Some(session) = guard.as_mut() {
+            // Once the host activity exists, ask its window for 60 Hz and
+            // disable the Java frame limiter; the runtime paces frames itself.
+            #[cfg(target_os = "android")]
+            {
+                use std::sync::atomic::{AtomicU8, Ordering as O8};
+                static STATE: AtomicU8 = AtomicU8::new(0); // 0 pending, 1 done, 2 gave up
+                if STATE.load(O8::Relaxed) == 0 {
+                    if frame_pacing::configure_host_window(session.host_java_vm) {
+                        STATE.store(1, O8::Relaxed);
+                    } else if f > 300 {
+                        STATE.store(2, O8::Relaxed);
+                        log_e!("Walzer32: frame pacing: host window setup failed");
+                    }
+                }
+            }
             if f == 0 || f.is_multiple_of(300) {
                 log_i!("Walzer32: nativeRender frame {}, total_draw_calls {}, swap_count {}", f, session.gles_total_draw_calls(), session.gles_swap_count());
             }
@@ -2264,6 +2283,8 @@ pub unsafe extern "C" fn Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeRender(
             }
         }
     }
+    #[cfg(target_os = "android")]
+    frame_pacing::frame_end(frame_entry_us);
 }
 
 #[unsafe(no_mangle)]
