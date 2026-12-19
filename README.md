@@ -4,6 +4,18 @@
 
 ---
 
+## Systemless module preview
+
+The deployment target is a systemless ARM32 compatibility module for KernelSU,
+Magisk and APatch on ARM64-only Android. The first [module preview](module/README.md)
+loads the runtime from a per-package bind mount. It currently needs an installed
+ARM64 host and a matching profile. The original ARM32 APK can supply all guest
+libraries and assets without being modified. PackageManager integration for a
+standalone ARM32 installation is still pending.
+
+Build the manager ZIP with `python scripts/build_module.py`. The output is
+`target/walzer32-module.zip`. Game files are supplied separately.
+
 ## Architecture Overview
 
 ```
