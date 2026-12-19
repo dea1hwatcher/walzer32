@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use walzer32_core::{GuestAddr, Memory, MemoryError, Reg};
 
 pub const JNI_SVC_MAGIC: u32 = 0x4A0000; // 'J' << 16
@@ -16,6 +17,53 @@ pub struct TextBitmapBinding {
     pub class: &'static str,
     pub callback: GuestAddr,
     pub render: Box<dyn Fn(&str, &str, [i32; 4]) -> Option<TextBitmap> + Send + Sync>,
+}
+
+/// Host-side background music backend. The guest's CocosDenshion layer does not
+/// mix music itself: it calls static methods on `org.cocos2dx.lib.Cocos2dxActivity`
+/// that drive a Java `MediaPlayer`. The bridge forwards those calls here so the
+/// host can route them to a real player (or drop them, as the default mock did).
+pub trait HostMusic: Send + Sync {
+    fn preload(&self, path: &str);
+    fn play(&self, path: &str, looping: bool);
+    fn pause(&self);
+    fn resume(&self);
+    fn rewind(&self);
+    fn stop(&self);
+    fn set_volume(&self, volume: f32);
+    fn volume(&self) -> f32;
+    fn is_playing(&self) -> bool;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticArgLayout {
+    Registers,
+    VaList,
+    Array,
+}
+
+#[allow(dead_code)]
+enum StaticArg {
+    Int(u32),
+    Long(u64),
+    Float(f32),
+    Double(f64),
+    Object(u32),
+}
+
+/// Picks the argument layout for a `CallStatic*Method{,V,A}` index.
+fn static_arg_layout(func_idx: u32) -> StaticArgLayout {
+    match func_idx {
+        jni_idx::CALL_STATIC_BOOLEAN_METHOD_V
+        | jni_idx::CALL_STATIC_INT_METHOD_V
+        | jni_idx::CALL_STATIC_FLOAT_METHOD_V
+        | jni_idx::CALL_STATIC_VOID_METHOD_V => StaticArgLayout::VaList,
+        jni_idx::CALL_STATIC_BOOLEAN_METHOD_A
+        | jni_idx::CALL_STATIC_INT_METHOD_A
+        | jni_idx::CALL_STATIC_FLOAT_METHOD_A
+        | jni_idx::CALL_STATIC_VOID_METHOD_A => StaticArgLayout::Array,
+        _ => StaticArgLayout::Registers,
+    }
 }
 
 pub const JNI_VERSION_1_1: u32 = 0x00010001;
@@ -99,14 +147,22 @@ pub mod jni_idx {
     pub const GET_STATIC_METHOD_ID: u32 = 113;
     pub const CALL_STATIC_OBJECT_METHOD: u32 = 114;
     pub const CALL_STATIC_BOOLEAN_METHOD: u32 = 117;
+    pub const CALL_STATIC_BOOLEAN_METHOD_V: u32 = 118;
+    pub const CALL_STATIC_BOOLEAN_METHOD_A: u32 = 119;
     pub const CALL_STATIC_BYTE_METHOD: u32 = 120;
     pub const CALL_STATIC_CHAR_METHOD: u32 = 123;
     pub const CALL_STATIC_SHORT_METHOD: u32 = 126;
     pub const CALL_STATIC_INT_METHOD: u32 = 129;
+    pub const CALL_STATIC_INT_METHOD_V: u32 = 130;
+    pub const CALL_STATIC_INT_METHOD_A: u32 = 131;
     pub const CALL_STATIC_LONG_METHOD: u32 = 132;
     pub const CALL_STATIC_FLOAT_METHOD: u32 = 135;
+    pub const CALL_STATIC_FLOAT_METHOD_V: u32 = 136;
+    pub const CALL_STATIC_FLOAT_METHOD_A: u32 = 137;
     pub const CALL_STATIC_DOUBLE_METHOD: u32 = 138;
     pub const CALL_STATIC_VOID_METHOD: u32 = 141;
+    pub const CALL_STATIC_VOID_METHOD_V: u32 = 142;
+    pub const CALL_STATIC_VOID_METHOD_A: u32 = 143;
     pub const GET_STATIC_FIELD_ID: u32 = 144;
     pub const GET_STATIC_OBJECT_FIELD: u32 = 145;
     pub const GET_STATIC_BOOLEAN_FIELD: u32 = 146;
@@ -292,6 +348,8 @@ pub struct JniBridge {
     pub direct_buffers: HashMap<u32, DirectBufferInfo>,
     pub audio_tracks: HashMap<u32, AudioTrackConfig>,
     pub audio_track_events: Vec<AudioTrackEvent>,
+    /// Host backend for the Cocos2dx background-music static methods.
+    pub host_music: Option<Arc<dyn HostMusic>>,
     pub local_frames: Vec<Vec<u32>>,
     pub weak_global_refs: HashMap<u32, u32>,
     pub package_name: String,
@@ -347,6 +405,7 @@ impl JniBridge {
             direct_buffers: HashMap::new(),
             audio_tracks: HashMap::new(),
             audio_track_events: Vec::new(),
+            host_music: None,
             package_name: "com.walzer32.app".to_string(),
             app_label: "Walzer32 App".to_string(),
             version_name: "1.0".to_string(),
@@ -522,6 +581,186 @@ impl JniBridge {
         Ok(true)
     }
 
+    /// How a static JNI method's arguments are laid out in guest memory.
+    fn read_static_args(
+        layout: StaticArgLayout,
+        signature: &str,
+        cpu: &walzer32_core::CpuState,
+        mem: &impl Memory,
+    ) -> Result<Vec<StaticArg>, MemoryError> {
+        // Parse parameter type descriptors between '(' and ')'.
+        let bytes = signature.as_bytes();
+        let mut params = Vec::new();
+        let mut i = 1;
+        while i < bytes.len() && bytes[i] != b')' {
+            match bytes[i] {
+                b'[' => {
+                    while i < bytes.len() && bytes[i] == b'[' {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'L' {
+                        while i < bytes.len() && bytes[i] != b';' {
+                            i += 1;
+                        }
+                    }
+                    i += 1;
+                    params.push(b'L');
+                }
+                b'L' => {
+                    while i < bytes.len() && bytes[i] != b';' {
+                        i += 1;
+                    }
+                    i += 1;
+                    params.push(b'L');
+                }
+                c => {
+                    params.push(c);
+                    i += 1;
+                }
+            }
+        }
+
+        let sp = GuestAddr::new(cpu.sp());
+        let ap = GuestAddr::new(cpu.reg(Reg::R3));
+        let read_word = |index: usize| -> Result<u32, MemoryError> {
+            match layout {
+                // `CallStatic*Method`: r3 holds the first vararg, the rest live on the stack.
+                StaticArgLayout::Registers => {
+                    if index == 0 {
+                        Ok(cpu.reg(Reg::R3))
+                    } else {
+                        mem.read_u32(sp.add((index as u32 - 1) * 4))
+                    }
+                }
+                // `CallStatic*MethodV`: r3 is the va_list pointer; slot 0 holds the saved
+                // r3 word, and the caller's stack arguments follow contiguously.
+                StaticArgLayout::VaList => mem.read_u32(ap.add(index as u32 * 4)),
+                // `CallStatic*MethodA`: r3 points to an array of 8-byte jvalues.
+                StaticArgLayout::Array => mem.read_u32(ap.add(index as u32 * 8)),
+            }
+        };
+
+        let mut args = Vec::with_capacity(params.len());
+        let mut word = 0usize;
+        for (param_index, &ty) in params.iter().enumerate() {
+            if layout == StaticArgLayout::Array {
+                let lo = read_word(param_index)?;
+                let hi = mem.read_u32(ap.add(param_index as u32 * 8 + 4))?;
+                args.push(match ty {
+                    b'Z' | b'B' | b'C' | b'S' | b'I' => StaticArg::Int(lo),
+                    b'J' => StaticArg::Long(((hi as u64) << 32) | lo as u64),
+                    b'F' => StaticArg::Float(f32::from_bits(lo)),
+                    b'D' => StaticArg::Double(f64::from_bits(((hi as u64) << 32) | lo as u64)),
+                    _ => StaticArg::Object(lo),
+                });
+                continue;
+            }
+            match ty {
+                b'Z' | b'B' | b'C' | b'S' | b'I' => {
+                    args.push(StaticArg::Int(read_word(word)?));
+                    word += 1;
+                }
+                // 64-bit values (and floats, which varargs promote to double) are 8-byte
+                // aligned; slot 0 is the saved r3 word, so odd slots are 8-byte aligned.
+                b'J' | b'D' | b'F' => {
+                    if word % 2 == 0 {
+                        word += 1;
+                    }
+                    let lo = read_word(word)? as u64;
+                    let hi = read_word(word + 1)? as u64;
+                    let bits = (hi << 32) | lo;
+                    args.push(match ty {
+                        b'J' => StaticArg::Long(bits),
+                        b'D' => StaticArg::Double(f64::from_bits(bits)),
+                        _ => StaticArg::Float(f64::from_bits(bits) as f32),
+                    });
+                    word += 2;
+                }
+                _ => {
+                    args.push(StaticArg::Object(read_word(word)?));
+                    word += 1;
+                }
+            }
+        }
+        Ok(args)
+    }
+
+    /// Forwards the CocosDenshion background-music static methods on
+    /// `org.cocos2dx.lib.Cocos2dxActivity` to the host music backend.
+    /// Returns false when the call is not one of those methods (or no backend
+    /// is installed) so the regular mock handling applies.
+    fn dispatch_host_music(
+        &mut self,
+        layout: StaticArgLayout,
+        cpu: &mut walzer32_core::CpuState,
+        mem: &mut impl Memory,
+    ) -> Result<bool, MemoryError> {
+        let method_id = cpu.reg(Reg::R2);
+        let Some(desc) = self.methods.get(&method_id) else {
+            return Ok(false);
+        };
+        if self.class_name_for_handle(desc.class_handle) != Some("org/cocos2dx/lib/Cocos2dxActivity") {
+            return Ok(false);
+        }
+        let name = desc.name.clone();
+        if !matches!(
+            name.as_str(),
+            "preloadBackgroundMusic"
+                | "playBackgroundMusic"
+                | "setBackgroundMusicVolume"
+                | "getBackgroundMusicVolume"
+                | "pauseBackgroundMusic"
+                | "resumeBackgroundMusic"
+                | "rewindBackgroundMusic"
+                | "stopBackgroundMusic"
+                | "isBackgroundMusicPlaying"
+        ) {
+            return Ok(false);
+        }
+        let Some(music) = self.host_music.clone() else {
+            return Ok(false);
+        };
+        let signature = desc.signature.clone();
+        let args = Self::read_static_args(layout, &signature, cpu, mem)?;
+        match name.as_str() {
+            "preloadBackgroundMusic" => {
+                if let Some(StaticArg::Object(handle)) = args.first() {
+                    if let Some(path) = self.strings.get(handle).cloned() {
+                        music.preload(&path);
+                    }
+                }
+            }
+            "playBackgroundMusic" => {
+                let path = match args.first() {
+                    Some(StaticArg::Object(handle)) => self.strings.get(handle).cloned().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let looping = matches!(args.get(1), Some(StaticArg::Int(v)) if *v != 0);
+                music.play(&path, looping);
+            }
+            "setBackgroundMusicVolume" => {
+                let volume = match args.first() {
+                    Some(StaticArg::Float(v)) => *v,
+                    Some(StaticArg::Double(v)) => *v as f32,
+                    _ => 0.0,
+                };
+                music.set_volume(volume);
+            }
+            "getBackgroundMusicVolume" => {
+                cpu.set_reg(Reg::R0, music.volume().to_bits());
+            }
+            "pauseBackgroundMusic" => music.pause(),
+            "resumeBackgroundMusic" => music.resume(),
+            "rewindBackgroundMusic" => music.rewind(),
+            "stopBackgroundMusic" => music.stop(),
+            "isBackgroundMusicPlaying" => {
+                cpu.set_reg(Reg::R0, if music.is_playing() { JNI_TRUE as u32 } else { JNI_FALSE as u32 });
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
     fn handle_jni_call(
         &mut self,
         func_idx: u32,
@@ -615,8 +854,16 @@ impl JniBridge {
                 };
                 cpu.set_reg(Reg::R0, result);
             }
-            jni_idx::CALL_BOOLEAN_METHOD | jni_idx::CALL_STATIC_BOOLEAN_METHOD => {
+            jni_idx::CALL_BOOLEAN_METHOD => {
                 cpu.set_reg(Reg::R0, 1); // JNI_TRUE
+            }
+            jni_idx::CALL_STATIC_BOOLEAN_METHOD
+            | jni_idx::CALL_STATIC_BOOLEAN_METHOD_V
+            | jni_idx::CALL_STATIC_BOOLEAN_METHOD_A => {
+                let layout = static_arg_layout(func_idx);
+                if !self.dispatch_host_music(layout, cpu, mem)? {
+                    cpu.set_reg(Reg::R0, 1); // JNI_TRUE
+                }
             }
             jni_idx::CALL_BYTE_METHOD | jni_idx::CALL_CHAR_METHOD | jni_idx::CALL_SHORT_METHOD => {
                 cpu.set_reg(Reg::R0, 0);
@@ -647,12 +894,26 @@ impl JniBridge {
                 };
                 cpu.set_reg(Reg::R0, result);
             }
+            jni_idx::CALL_STATIC_INT_METHOD_V | jni_idx::CALL_STATIC_INT_METHOD_A => {
+                let layout = static_arg_layout(func_idx);
+                if !self.dispatch_host_music(layout, cpu, mem)? {
+                    cpu.set_reg(Reg::R0, 0);
+                }
+            }
             jni_idx::CALL_LONG_METHOD | jni_idx::CALL_LONG_METHOD_A | jni_idx::CALL_STATIC_LONG_METHOD => {
                 cpu.set_reg(Reg::R0, 0);
                 cpu.set_reg(Reg::R1, 0);
             }
-            jni_idx::CALL_FLOAT_METHOD | jni_idx::CALL_STATIC_FLOAT_METHOD => {
+            jni_idx::CALL_FLOAT_METHOD => {
                 cpu.set_reg(Reg::R0, 0);
+            }
+            jni_idx::CALL_STATIC_FLOAT_METHOD
+            | jni_idx::CALL_STATIC_FLOAT_METHOD_V
+            | jni_idx::CALL_STATIC_FLOAT_METHOD_A => {
+                let layout = static_arg_layout(func_idx);
+                if !self.dispatch_host_music(layout, cpu, mem)? {
+                    cpu.set_reg(Reg::R0, 0);
+                }
             }
             jni_idx::CALL_DOUBLE_METHOD | jni_idx::CALL_STATIC_DOUBLE_METHOD => {
                 cpu.set_reg(Reg::R0, 0);
@@ -669,7 +930,15 @@ impl JniBridge {
                 }
                 cpu.set_reg(Reg::R0, 0);
             }
-            jni_idx::CALL_VOID_METHOD | jni_idx::CALL_VOID_METHOD_A | jni_idx::CALL_STATIC_VOID_METHOD => {
+            jni_idx::CALL_STATIC_VOID_METHOD
+            | jni_idx::CALL_STATIC_VOID_METHOD_V
+            | jni_idx::CALL_STATIC_VOID_METHOD_A => {
+                let layout = static_arg_layout(func_idx);
+                if !self.dispatch_host_music(layout, cpu, mem)? {
+                    cpu.set_reg(Reg::R0, 0);
+                }
+            }
+            jni_idx::CALL_VOID_METHOD | jni_idx::CALL_VOID_METHOD_A => {
                 cpu.set_reg(Reg::R0, 0);
             }
             jni_idx::CALL_NONVIRTUAL_VOID_METHOD | jni_idx::CALL_NONVIRTUAL_VOID_METHOD_A => {
