@@ -117,13 +117,21 @@ Open **Cars** and return with **Back** to check input and scene transitions.
 Press **Ride** and wait for `GameScene`. Verify that distance increases and
 the pause button works. Check that `files/playerPlist.plist` exists in the
 app's data directory and that the money shown in the menu survives a restart.
-The guest's OpenAL library reaches the audio device through Java's
-`android.media.AudioTrack` JNI calls. The runtime bridges `getMinBufferSize`,
-the `AudioTrack` constructor, `play`/`pause`/`stop`/`release` and `write`,
-feeds the mixed PCM into the host AAudio stream and paces `write` so the
-OpenAL mixer thread sleeps between buffers instead of spinning. On the Xperia
-this keeps the process at roughly a third of one core in the menu and in
-gameplay (previously the mixer thread alone held a full core).
+Sound effects and engine loops come from the guest's OpenAL library, which
+reaches the audio device through Java's `android.media.AudioTrack` JNI calls.
+The runtime bridges `getMinBufferSize`, the `AudioTrack` constructor,
+`play`/`pause`/`stop`/`release` and `write`, feeds the mixed PCM into the host
+AAudio stream and paces `write` so the OpenAL mixer thread sleeps between
+buffers instead of spinning. On the Xperia this keeps the process at roughly a
+third of one core in the menu and in gameplay (previously the mixer thread
+alone held a full core).
+
+Background music does not go through OpenAL: CocosDenshion calls the static
+`preloadBackgroundMusic` / `playBackgroundMusic` / `setBackgroundMusicVolume`
+and transport methods on `org.cocos2dx.lib.Cocos2dxActivity`, which drive a
+Java `MediaPlayer`. The runtime forwards those calls through the cached host
+`JavaVM` to the real activity in the same process, so the bundled ogg tracks
+play with the normal Android media pipeline.
 
 With the original guest on the Xperia, `nativeInit` takes about 1.4 seconds
 and `MenuScene` appears about 4.2 seconds after `nativeInit` starts (was 18
