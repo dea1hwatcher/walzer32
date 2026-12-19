@@ -76,29 +76,11 @@ pub fn extract_arm32_jni_exports(arm32_elf: &[u8]) -> Vec<String> {
     exports
 }
 
-/// Encodes AArch64 `ADRP X16, target_page`, `LDR X16, [X16, #off]`, `BR X16`.
-#[allow(dead_code)]
-fn emit_got_tail_jump(buf: &mut Vec<u8>, code_vaddr: usize, got_vaddr: usize) {
-    let page_diff = ((got_vaddr >> 12) as i64) - ((code_vaddr >> 12) as i64);
-    let imm21 = (page_diff as u32) & 0x1F_FFFF;
-    let immlo = imm21 & 3;
-    let immhi = (imm21 >> 2) & 0x7_FFFF;
-    let adrp = 0x9000_0010u32 | (immlo << 29) | (immhi << 5);
-
-    let got_off12 = ((got_vaddr & 0xFFF) >> 3) as u32;
-    let ldr = 0xF940_0210u32 | (got_off12 << 10);
-    let br_x16 = 0xD61F_0200u32;
-
-    buf.extend_from_slice(&adrp.to_le_bytes());
-    buf.extend_from_slice(&ldr.to_le_bytes());
-    buf.extend_from_slice(&br_x16.to_le_bytes());
-}
-
 /// Generates a dynamic 64-bit `EM_AARCH64` ELF `.so` proxy library.
 ///
 /// The generated library declares `DT_SONAME` and `DT_NEEDED` (`libwalzer32.so` plus `extra_needed`),
-/// exports `JNI_OnLoad` (tail-calling `walzer32_proxy_jni_onload` via GOT `R_AARCH64_GLOB_DAT`) and
-/// all provided `exported_symbols` (`Java_*` etc.) with valid `.dynsym`, `.dynstr`, `.hash`, and `PT_DYNAMIC`.
+/// imports `walzer32_proxy_jni_onload` via GOT `R_AARCH64_GLOB_DAT` (triggering `libwalzer32.so`
+/// `.init_array` on load), and exports `JNI_OnLoad` + all `exported_symbols` (`Java_*`, etc.).
 pub fn generate_dynamic_arm64_stub(
     soname: &str,
     extra_needed: &[&str],
@@ -349,7 +331,7 @@ pub fn generate_dynamic_arm64_stub(
 
     // 6. .text stubs
     let mut text_buf = Vec::new();
-    for (_i, name) in exports.iter().enumerate() {
+    for name in &exports {
         if name == "JNI_OnLoad" {
             // MOVZ W0, #6
             text_buf.extend_from_slice(&0x5280_00C0u32.to_le_bytes());
