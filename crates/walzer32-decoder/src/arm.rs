@@ -806,8 +806,8 @@ impl ArmDecoder {
             }
         }
 
-        // NEON Element and Structure Load/Store (VLD1..4, VST1..4: 1111 0100 ...)
-        if (raw & 0xFF00_0000) == 0xF400_0000 {
+        // NEON Element and Structure Load/Store (VLD1..4, VST1..4: 1111 0100 U D L 0 Rn, bit 20 == 0)
+        if (raw & 0xFF10_0000) == 0xF400_0000 {
             let is_load = (raw & (1 << 21)) != 0;
             let d_bit = (raw >> 22) & 1;
             let first_reg = (((raw >> 12) & 0xF) | (d_bit << 4)) as u8;
@@ -1858,19 +1858,30 @@ impl ArmDecoder {
                     src1: dst,
                     src2,
                 };
-            } else if opc2 == 0b0001 {
-                return Op::VfpAlu {
-                    op: VfpOp::Sqrt,
-                    size,
-                    dst,
-                    src1: src2,
-                    src2,
-                };
             } else if opc2 == 0b0000 {
                 let bit6 = (raw >> 6) & 1;
                 let bit7 = (raw >> 7) & 1;
                 if bit6 == 1 {
-                    let op = if bit7 == 1 { VfpOp::Abs } else { VfpOp::Neg };
+                    if bit7 == 1 {
+                        return Op::VfpAlu {
+                            op: VfpOp::Abs,
+                            size,
+                            dst,
+                            src1: src2,
+                            src2,
+                        };
+                    }
+                    return Op::VfpMov {
+                        size,
+                        dst,
+                        src: src2,
+                    };
+                }
+            } else if opc2 == 0b0001 {
+                let bit6 = (raw >> 6) & 1;
+                let bit7 = (raw >> 7) & 1;
+                if bit6 == 1 {
+                    let op = if bit7 == 1 { VfpOp::Sqrt } else { VfpOp::Neg };
                     return Op::VfpAlu {
                         op,
                         size,
@@ -1939,18 +1950,18 @@ impl ArmDecoder {
 
         let vfp_op = match (op_code, bit6) {
             (0b0000, 0) => VfpOp::Mla,
-            (0b0000, 1) => VfpOp::Nmla,
-            (0b0001, 0) => VfpOp::Mls,
-            (0b0001, 1) => VfpOp::Nmls,
+            (0b0000, 1) => VfpOp::Mls,
+            (0b0001, 0) => VfpOp::Nmls,
+            (0b0001, 1) => VfpOp::Nmla,
             (0b0011, 0) => VfpOp::Add,
             (0b0011, 1) => VfpOp::Sub,
             (0b0010, 0) => VfpOp::Mul,
             (0b0010, 1) => VfpOp::Nmul,
             (0b1000, 0) => VfpOp::Div,
+            (0b1001, 0) => VfpOp::Fnms,
+            (0b1001, 1) => VfpOp::Fnma,
             (0b1010, 0) => VfpOp::Fma,
             (0b1010, 1) => VfpOp::Fms,
-            (0b1011, 0) => VfpOp::Fnma,
-            (0b1011, 1) => VfpOp::Fnms,
             _ => return Op::Unknown(raw),
         };
 
@@ -2113,6 +2124,21 @@ mod tests {
                 assert_eq!(size, VfpSize::F32);
             }
             _ => panic!("Expected VFMA"),
+        }
+
+        // Verify VMLS/VNMLS/VNMLA/VFNMS/VFNMA encodings match ARMv7 VFP spec
+        let vfp_cases = [
+            (0xEE01_2A43, VfpOp::Mls),  // VMLS.F32 s4, s2, s6
+            (0xEE11_2A03, VfpOp::Nmls), // VNMLS.F32 s4, s2, s6
+            (0xEE11_2A43, VfpOp::Nmla), // VNMLA.F32 s4, s2, s6
+            (0xEE91_2A03, VfpOp::Fnms), // VFNMS.F32 s4, s2, s6
+            (0xEE91_2A43, VfpOp::Fnma), // VFNMA.F32 s4, s2, s6
+        ];
+        for (word, expected_op) in vfp_cases {
+            match ArmDecoder::decode(word).op {
+                Op::VfpAlu { op, .. } => assert_eq!(op, expected_op, "word=0x{word:08x}"),
+                other => panic!("Expected VfpAlu for 0x{word:08x}, got {other:?}"),
+            }
         }
     }
 
@@ -2816,6 +2842,56 @@ mod tests {
                 op: VfpCvtOp::S32FromF32,
                 dst: VfpReg::S(0),
                 src: VfpReg::S(0),
+            }
+        );
+
+        // VMOV.F32 s17, s0 (0xEEF0_8A40) - must NOT decode as VfpOp::Neg
+        let inst_vmov = ArmDecoder::decode(0xEEF0_8A40);
+        assert_eq!(
+            inst_vmov.op,
+            Op::VfpMov {
+                size: VfpSize::F32,
+                dst: VfpReg::S(17),
+                src: VfpReg::S(0),
+            }
+        );
+
+        // VABS.F32 s0, s1 (0xEEB0_0AE0)
+        let inst_vabs = ArmDecoder::decode(0xEEB0_0AE0);
+        assert_eq!(
+            inst_vabs.op,
+            Op::VfpAlu {
+                op: VfpOp::Abs,
+                size: VfpSize::F32,
+                dst: VfpReg::S(0),
+                src1: VfpReg::S(1),
+                src2: VfpReg::S(1),
+            }
+        );
+
+        // VNEG.F32 s0, s1 (0xEEB1_0A60) - must NOT decode as VfpOp::Sqrt
+        let inst_vneg = ArmDecoder::decode(0xEEB1_0A60);
+        assert_eq!(
+            inst_vneg.op,
+            Op::VfpAlu {
+                op: VfpOp::Neg,
+                size: VfpSize::F32,
+                dst: VfpReg::S(0),
+                src1: VfpReg::S(1),
+                src2: VfpReg::S(1),
+            }
+        );
+
+        // VSQRT.F64 d2, d3 (0xEEB1_2BC3)
+        let inst_vsqrt = ArmDecoder::decode(0xEEB1_2BC3);
+        assert_eq!(
+            inst_vsqrt.op,
+            Op::VfpAlu {
+                op: VfpOp::Sqrt,
+                size: VfpSize::F64,
+                dst: VfpReg::D(2),
+                src1: VfpReg::D(3),
+                src2: VfpReg::D(3),
             }
         );
     }

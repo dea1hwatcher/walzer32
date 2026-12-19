@@ -525,7 +525,18 @@ impl ThumbDecoder {
         let is_sp = ((hw >> 11) & 1) != 0;
         let rd = Reg::from_u8(((hw >> 8) & 0x7) as u8).unwrap_or(Reg::R0);
         let imm8 = ((hw & 0xFF) as u32) * 4;
-        let rn = if is_sp { Reg::SP } else { Reg::PC };
+        if !is_sp {
+            // ARMv7 ADR (Encoding T1): Result = Align(PC, 4) + imm32
+            return ArmInst::new(
+                Cond::AL,
+                Op::Adr {
+                    rd,
+                    add: true,
+                    imm: imm8,
+                },
+                raw,
+            );
+        }
 
         ArmInst::new(
             Cond::AL,
@@ -533,7 +544,7 @@ impl ThumbDecoder {
                 op: AluOp::Add,
                 set_flags: false,
                 rd,
-                rn,
+                rn: Reg::SP,
                 op2: Operand2::Imm(imm8),
             },
             raw,
@@ -1057,14 +1068,26 @@ impl ThumbDecoder {
             }
         }
 
-        // Thumb-32 ADDW: 1111 0 i 1 0 0 0 0 0 Rn | 0 imm3 Rd imm8
+        // Thumb-32 ADDW / ADR (T3): 1111 0 i 1 0 0 0 0 0 Rn | 0 imm3 Rd imm8
         if (hw1 & 0xFBE0) == 0xF200 && (hw2 & 0x8000) == 0 {
             let i = ((hw1 >> 10) & 1) as u32;
-            let rn = Reg::from_u8((hw1 & 0xF) as u8).unwrap_or(Reg::R0);
+            let rn_raw = (hw1 & 0xF) as u8;
+            let rn = Reg::from_u8(rn_raw).unwrap_or(Reg::R0);
             let imm3 = ((hw2 >> 12) & 7) as u32;
             let rd = Reg::from_u8(((hw2 >> 8) & 0xF) as u8).unwrap_or(Reg::R0);
             let imm8 = (hw2 & 0xFF) as u32;
             let imm12 = (i << 11) | (imm3 << 8) | imm8;
+            if rn_raw == 15 {
+                return ArmInst::new(
+                    Cond::AL,
+                    Op::Adr {
+                        rd,
+                        add: true,
+                        imm: imm12,
+                    },
+                    raw,
+                );
+            }
             return ArmInst::new(
                 Cond::AL,
                 Op::Alu {
@@ -1078,14 +1101,26 @@ impl ThumbDecoder {
             );
         }
 
-        // Thumb-32 SUBW: 1111 0 i 1 0 1 0 1 0 Rn | 0 imm3 Rd imm8
+        // Thumb-32 SUBW / ADR (T2): 1111 0 i 1 0 1 0 1 0 Rn | 0 imm3 Rd imm8
         if (hw1 & 0xFBE0) == 0xF2A0 && (hw2 & 0x8000) == 0 {
             let i = ((hw1 >> 10) & 1) as u32;
-            let rn = Reg::from_u8((hw1 & 0xF) as u8).unwrap_or(Reg::R0);
+            let rn_raw = (hw1 & 0xF) as u8;
+            let rn = Reg::from_u8(rn_raw).unwrap_or(Reg::R0);
             let imm3 = ((hw2 >> 12) & 7) as u32;
             let rd = Reg::from_u8(((hw2 >> 8) & 0xF) as u8).unwrap_or(Reg::R0);
             let imm8 = (hw2 & 0xFF) as u32;
             let imm12 = (i << 11) | (imm3 << 8) | imm8;
+            if rn_raw == 15 {
+                return ArmInst::new(
+                    Cond::AL,
+                    Op::Adr {
+                        rd,
+                        add: false,
+                        imm: imm12,
+                    },
+                    raw,
+                );
+            }
             return ArmInst::new(
                 Cond::AL,
                 Op::Alu {
@@ -1226,8 +1261,9 @@ impl ThumbDecoder {
             }
         }
 
-        // Thumb-2 NEON Load/Store (VLD1..4 / VST1..4: 0xF900..)
-        if (hw1 & 0xFF00) == 0xF900 {
+        // Thumb-2 NEON Element/Structure Load/Store (VLD1..4 / VST1..4: 1111 1001 U D L 0 Rn, b4 == 0).
+        // When b4 == 1 (0xF91x/0xF93x/0xF99x/0xF9Bx), the encoding belongs to Thumb-2 LDRSB/LDRSH/PLI.
+        if (hw1 & 0xFF10) == 0xF900 {
             let arm_raw = 0xF400_0000 | (((hw1 & 0x00FF) as u32) << 16) | (hw2 as u32);
             if let Some(inst) = ArmDecoder::decode_neon(arm_raw) {
                 return ArmInst::new(Cond::AL, inst.op, raw);
@@ -1586,19 +1622,13 @@ impl ThumbDecoder {
                     }
                 }
                 0b0011 => {
-                    if rn_raw == 15 {
-                        return ArmInst::new(
-                            Cond::AL,
-                            Op::Alu {
-                                op: AluOp::Mvn,
-                                set_flags,
-                                rd,
-                                rn: Reg::R0,
-                                op2,
-                            },
-                            raw,
-                        );
-                    }
+                    // MVN is the Rn=PC alias of ORN (shifted register).
+                    let (op, rn) = if rn_raw == 15 {
+                        (AluOp::Mvn, Reg::R0)
+                    } else {
+                        (AluOp::Orn, rn)
+                    };
+                    return ArmInst::new(Cond::AL, Op::Alu { op, set_flags, rd, rn, op2 }, raw);
                 }
                 0b0100 => {
                     if set_flags && rd_raw == 15 {
@@ -2905,6 +2935,68 @@ mod tests {
                 },
             }
         );
+
+        // LDRSH.W SL (R10), [R5, R1] -> hw1=0xF935, hw2=0xA001 (must NOT be misdecoded as NEON VLD4)
+        let (ldrsh_reg, sz_ldrsh) = ThumbDecoder::decode(0xF935, Some(0xA001));
+        assert_eq!(sz_ldrsh, 4);
+        assert_eq!(
+            ldrsh_reg.op,
+            Op::LoadStore {
+                is_load: true,
+                size: MemSize::Halfword,
+                signed: true,
+                rd: Reg::R10,
+                rn: Reg::R5,
+                addr_mode: AddrMode::Offset {
+                    offset: AddrOffset::Reg {
+                        rm: Reg::R1,
+                        shift_type: ShiftType::Lsl,
+                        shift_imm: 0,
+                    },
+                    add: true,
+                },
+            }
+        );
+
+        // LDRSH.W R0, [R0, #6] -> hw1=0xF9B0, hw2=0x0006 (must NOT be misdecoded as NEON VLD1)
+        let (ldrsh_imm, sz_ldrsh_imm) = ThumbDecoder::decode(0xF9B0, Some(0x0006));
+        assert_eq!(sz_ldrsh_imm, 4);
+        assert_eq!(
+            ldrsh_imm.op,
+            Op::LoadStore {
+                is_load: true,
+                size: MemSize::Halfword,
+                signed: true,
+                rd: Reg::R0,
+                rn: Reg::R0,
+                addr_mode: AddrMode::Offset {
+                    offset: AddrOffset::Imm(6),
+                    add: true,
+                },
+            }
+        );
+
+        // LDRSB.W R2, [R3, R4] -> hw1=0xF913, hw2=0x2004
+        let (ldrsb_reg, sz_ldrsb) = ThumbDecoder::decode(0xF913, Some(0x2004));
+        assert_eq!(sz_ldrsb, 4);
+        assert_eq!(
+            ldrsb_reg.op,
+            Op::LoadStore {
+                is_load: true,
+                size: MemSize::Byte,
+                signed: true,
+                rd: Reg::R2,
+                rn: Reg::R3,
+                addr_mode: AddrMode::Offset {
+                    offset: AddrOffset::Reg {
+                        rm: Reg::R4,
+                        shift_type: ShiftType::Lsl,
+                        shift_imm: 0,
+                    },
+                    add: true,
+                },
+            }
+        );
     }
 
     #[test]
@@ -2999,5 +3091,37 @@ mod tests {
                 op2: Operand2::Imm(0),
             }
         );
+    }
+
+    #[test]
+    fn test_thumb_adr_t1_t2_t3_and_add_pc_distinction() {
+        // T1: ADR r2, #64 (ADD r2, PC, #64) -> 0xA210
+        let (inst_t1, sz_t1) = ThumbDecoder::decode(0xA210, None);
+        assert_eq!(sz_t1, 2);
+        assert_eq!(inst_t1.op, Op::Adr { rd: Reg::R2, add: true, imm: 64 });
+
+        // T3: ADR.W r5, #+0x924 -> hw1=0xF60F (i=1), hw2=0x1524 (imm3=1, rd=5, imm8=0x24)
+        let (inst_t3, sz_t3) = ThumbDecoder::decode(0xF60F, Some(0x1524));
+        assert_eq!(sz_t3, 4);
+        assert_eq!(inst_t3.op, Op::Adr { rd: Reg::R5, add: true, imm: 0x924 });
+
+        // T2: ADR.W r3, #-0x104 -> hw1=0xF2AF (i=0), hw2=0x1304
+        let (inst_t2, sz_t2) = ThumbDecoder::decode(0xF2AF, Some(0x1304));
+        assert_eq!(sz_t2, 4);
+        assert_eq!(inst_t2.op, Op::Adr { rd: Reg::R3, add: false, imm: 0x104 });
+
+        // High-reg ADD r0, pc -> 0x4478 MUST remain unaligned Op::Alu(Add) for PIC GOT math
+        let (inst_add_pc, sz_add_pc) = ThumbDecoder::decode(0x4478, None);
+        assert_eq!(sz_add_pc, 2);
+        assert!(matches!(
+            inst_add_pc.op,
+            Op::Alu {
+                op: AluOp::Add,
+                rd: Reg::R0,
+                rn: Reg::R0,
+                op2: Operand2::Reg { rm: Reg::PC, .. },
+                ..
+            }
+        ));
     }
 }

@@ -60,33 +60,17 @@ impl Superblock {
 
     /// Resolves the guest address for the instruction at `idx`
     pub fn inst_pc(&self, idx: usize) -> GuestAddr {
-        if let Some(&addr) = self.inst_addrs.get(idx) {
-            addr
-        } else if self.is_thumb {
-            self.entry.add((idx * 2) as u32)
-        } else {
-            self.entry.add((idx * 4) as u32)
-        }
+        crate::ir::resolve_inst_pc(self.entry, self.is_thumb, &self.inst_addrs, idx)
     }
 
     /// Computes the architectural PC read value for instruction `idx` (+8 for ARM, +4 for Thumb)
     pub fn pc_read_val(&self, idx: usize) -> u32 {
-        let addr = self.inst_pc(idx).as_u32();
-        if self.is_thumb {
-            addr + 4
-        } else {
-            addr + 8
-        }
+        crate::ir::compute_pc_read_val(self.inst_pc(idx).as_u32(), self.is_thumb)
     }
 
     /// Computes PC value for PC-relative memory operations (+8 for ARM, (addr + 4) & !3 for Thumb)
     pub fn pc_mem_read_val(&self, idx: usize) -> u32 {
-        let addr = self.inst_pc(idx).as_u32();
-        if self.is_thumb {
-            (addr + 4) & !3
-        } else {
-            addr + 8
-        }
+        crate::ir::compute_pc_mem_read_val(self.inst_pc(idx).as_u32(), self.is_thumb)
     }
 }
 

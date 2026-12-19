@@ -19,6 +19,13 @@ pub enum BlockExit {
         rm: Reg,
         fallthrough: GuestAddr,
     },
+    /// Indirect branch-and-link (BLX rm) where target register may alias LR
+    IndirectLink {
+        cond: Cond,
+        rm: Reg,
+        ret_addr: u32,
+        fallthrough: GuestAddr,
+    },
     /// Supervisor Call (System Call)
     Svc { imm: u32, next_pc: GuestAddr },
     /// Breakpoint instruction
@@ -60,6 +67,35 @@ pub struct IrBlock {
     pub is_call: bool,
 }
 
+/// Resolves the guest address for instruction `idx` from explicit addresses or base offset.
+pub fn resolve_inst_pc(entry: GuestAddr, is_thumb: bool, inst_addrs: &[GuestAddr], idx: usize) -> GuestAddr {
+    if let Some(&addr) = inst_addrs.get(idx) {
+        addr
+    } else if is_thumb {
+        entry.add((idx * 2) as u32)
+    } else {
+        entry.add((idx * 4) as u32)
+    }
+}
+
+/// Computes the architectural PC read value (+8 for ARM, +4 for Thumb).
+pub fn compute_pc_read_val(addr: u32, is_thumb: bool) -> u32 {
+    if is_thumb {
+        addr + 4
+    } else {
+        addr + 8
+    }
+}
+
+/// Computes PC value for PC-relative loads (+8 for ARM, (addr + 4) & !3 for Thumb).
+pub fn compute_pc_mem_read_val(addr: u32, is_thumb: bool) -> u32 {
+    if is_thumb {
+        (addr + 4) & !3
+    } else {
+        addr + 8
+    }
+}
+
 impl IrBlock {
     pub fn new(entry: GuestAddr, is_thumb: bool) -> Self {
         Self {
@@ -75,32 +111,16 @@ impl IrBlock {
 
     /// Resolves the guest address for the instruction at `idx`
     pub fn inst_pc(&self, idx: usize) -> GuestAddr {
-        if let Some(&addr) = self.inst_addrs.get(idx) {
-            addr
-        } else if self.is_thumb {
-            self.entry.add((idx * 2) as u32)
-        } else {
-            self.entry.add((idx * 4) as u32)
-        }
+        resolve_inst_pc(self.entry, self.is_thumb, &self.inst_addrs, idx)
     }
 
     /// Computes the architectural PC read value for instruction `idx` (+8 for ARM, +4 for Thumb)
     pub fn pc_read_val(&self, idx: usize) -> u32 {
-        let addr = self.inst_pc(idx).as_u32();
-        if self.is_thumb {
-            addr + 4
-        } else {
-            addr + 8
-        }
+        compute_pc_read_val(self.inst_pc(idx).as_u32(), self.is_thumb)
     }
 
     /// Computes PC value for PC-relative memory operations (+8 for ARM, (addr + 4) & !3 for Thumb)
     pub fn pc_mem_read_val(&self, idx: usize) -> u32 {
-        let addr = self.inst_pc(idx).as_u32();
-        if self.is_thumb {
-            (addr + 4) & !3
-        } else {
-            addr + 8
-        }
+        compute_pc_mem_read_val(self.inst_pc(idx).as_u32(), self.is_thumb)
     }
 }

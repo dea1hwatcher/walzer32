@@ -18,6 +18,7 @@ pub enum AluOp {
     Mov, // 1101: Rd = Op2
     Bic, // 1110: Rd = Rn & ~Op2
     Mvn, // 1111: Rd = ~Op2
+    Orn, // Thumb-2: Rd = Rn | ~Op2
 }
 
 impl AluOp {
@@ -362,6 +363,11 @@ pub enum Op {
         rd: Reg,
         rn: Reg,
         op2: Operand2,
+    },
+    Adr {
+        rd: Reg,
+        add: bool,
+        imm: u32,
     },
     Mul {
         op: MulOp,

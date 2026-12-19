@@ -82,6 +82,21 @@ impl Interpreter {
                 cpu.set_pc(next_pc);
                 Ok(StepResult::Continue)
             }
+            Op::Adr { rd, add, imm } => {
+                let base = if is_thumb {
+                    pc.as_u32().wrapping_add(4) & !3
+                } else {
+                    pc.as_u32().wrapping_add(8)
+                };
+                let res = if add {
+                    base.wrapping_add(imm)
+                } else {
+                    base.wrapping_sub(imm)
+                };
+                cpu.set_reg(rd, res);
+                cpu.set_pc(next_pc);
+                Ok(StepResult::Continue)
+            }
             Op::Alu {
                 op,
                 mut set_flags,
@@ -92,11 +107,11 @@ impl Interpreter {
                 if in_it_block && !op.is_test() {
                     set_flags = false;
                 }
-                let op2_val = Self::eval_op2(cpu, op2);
+                let pc_read_val = pc.add(if is_thumb { 4 } else { 8 }).as_u32();
+                let op2_val = Self::eval_op2(cpu, op2, pc_read_val);
                 let rn_val = if rn.is_pc() {
                     // ARM PC-relative reads: PC + 8 in ARM, PC + 4 in Thumb
-                    let pc_offset = if is_thumb { 4 } else { 8 };
-                    pc.add(pc_offset).as_u32()
+                    pc_read_val
                 } else {
                     cpu.reg(rn)
                 };
@@ -174,6 +189,12 @@ impl Interpreter {
                     }
                     AluOp::Orr => {
                         res = rn_val | op2_val;
+                        if set_flags {
+                            cpu.update_nz(res);
+                        }
+                    }
+                    AluOp::Orn => {
+                        res = rn_val | !op2_val;
                         if set_flags {
                             cpu.update_nz(res);
                         }
@@ -299,7 +320,15 @@ impl Interpreter {
                 Ok(StepResult::Branch { target: target_addr })
             }
             Op::BranchExchange { link, rm } => {
-                let target_raw = cpu.reg(rm);
+                let target_raw = if rm == Reg::PC {
+                    if is_thumb {
+                        (pc.as_u32().wrapping_add(4)) & !3
+                    } else {
+                        (pc.as_u32().wrapping_add(8)) & !3
+                    }
+                } else {
+                    cpu.reg(rm)
+                };
                 let thumb_target = (target_raw & 1) != 0;
                 let target_addr = GuestAddr::new(target_raw & !1);
 
@@ -333,39 +362,38 @@ impl Interpreter {
 
                 let (eff_addr, wb_val) = Self::eval_addr_mode(cpu, rn_val, addr_mode);
 
-                if let Some(new_rn) = wb_val {
-                    cpu.set_reg(rn, new_rn);
-                }
-
                 if is_load {
-                    let val = match (size, signed) {
-                        (MemSize::Byte, false) => mem.read_u8(GuestAddr::new(eff_addr))? as u32,
-                        (MemSize::Byte, true) => mem.read_u8(GuestAddr::new(eff_addr))? as i8 as i32 as u32,
-                        (MemSize::Halfword, false) => mem.read_u16(GuestAddr::new(eff_addr))? as u32,
-                        (MemSize::Halfword, true) => mem.read_u16(GuestAddr::new(eff_addr))? as i16 as i32 as u32,
-                        (MemSize::Word, _) => mem.read_u32(GuestAddr::new(eff_addr))?,
+                    let (val, val2) = match (size, signed) {
+                        (MemSize::Byte, false) => (mem.read_u8(GuestAddr::new(eff_addr))? as u32, 0),
+                        (MemSize::Byte, true) => (mem.read_u8(GuestAddr::new(eff_addr))? as i8 as i32 as u32, 0),
+                        (MemSize::Halfword, false) => (mem.read_u16(GuestAddr::new(eff_addr))? as u32, 0),
+                        (MemSize::Halfword, true) => (mem.read_u16(GuestAddr::new(eff_addr))? as i16 as i32 as u32, 0),
+                        (MemSize::Word, _) => (mem.read_u32(GuestAddr::new(eff_addr))?, 0),
                         (MemSize::Doubleword, _) => {
                             let v0 = mem.read_u32(GuestAddr::new(eff_addr))?;
                             let v1 = mem.read_u32(GuestAddr::new(eff_addr.wrapping_add(4)))?;
-                            cpu.set_reg(rd, v0);
-                            if let Some(rd2) = Reg::from_u8(rd.index() as u8 + 1) {
-                                cpu.set_reg(rd2, v1);
-                            }
-                            v0
+                            (v0, v1)
                         }
                     };
 
-                    if size != MemSize::Doubleword {
-                        if rd.is_pc() {
-                            let target = GuestAddr::new(val & !1);
-                            cpu.set_pc(target);
-                            if (val & 1) != 0 {
-                                cpu.set_thumb(true);
-                            }
-                            return Ok(StepResult::Branch { target });
-                        } else {
-                            cpu.set_reg(rd, val);
+                    if let Some(new_rn) = wb_val {
+                        cpu.set_reg(rn, new_rn);
+                    }
+
+                    if size == MemSize::Doubleword {
+                        cpu.set_reg(rd, val);
+                        if let Some(rd2) = Reg::from_u8(rd.index() as u8 + 1) {
+                            cpu.set_reg(rd2, val2);
                         }
+                    } else if rd.is_pc() {
+                        let target = GuestAddr::new(val & !1);
+                        cpu.set_pc(target);
+                        if (val & 1) != 0 {
+                            cpu.set_thumb(true);
+                        }
+                        return Ok(StepResult::Branch { target });
+                    } else {
+                        cpu.set_reg(rd, val);
                     }
                 } else {
                     let val = cpu.reg(rd);
@@ -383,6 +411,9 @@ impl Interpreter {
                             mem.write_u32(GuestAddr::new(eff_addr), v0)?;
                             mem.write_u32(GuestAddr::new(eff_addr.wrapping_add(4)), v1)?;
                         }
+                    }
+                    if let Some(new_rn) = wb_val {
+                        cpu.set_reg(rn, new_rn);
                     }
                 }
 
@@ -1794,6 +1825,7 @@ impl Interpreter {
                 let val = mem.read_u32(addr)?;
                 let granule = addr.as_u32() & walzer32_core::RESERVATION_MASK;
                 cpu.exclusive_addr = granule;
+                cpu.exclusive_val = val;
                 walzer32_core::GlobalExclusiveMonitor::global().set_reservation(cpu.thread_id as usize, addr.as_u32());
                 cpu.set_reg(rd, val);
                 cpu.set_pc(next_pc);
@@ -1805,10 +1837,16 @@ impl Interpreter {
                 let monitor = walzer32_core::GlobalExclusiveMonitor::global();
                 if monitor.check_and_clear(thread_id, addr) {
                     let val = cpu.reg(rm);
-                    mem.write_u32(GuestAddr::new(addr), val)?;
-                    monitor.clear_all(addr);
-                    cpu.exclusive_addr = walzer32_core::INVALID_RESERVATION;
-                    cpu.set_reg(rd, 0); // 0 indicates success in ARM STREX
+                    let expected = cpu.exclusive_val;
+                    let prev = mem.atomic_cmpxchg_u32(GuestAddr::new(addr), expected, val)?;
+                    if prev == expected {
+                        monitor.clear_all(addr);
+                        cpu.exclusive_addr = walzer32_core::INVALID_RESERVATION;
+                        cpu.set_reg(rd, 0); // 0 indicates success in ARM STREX
+                    } else {
+                        cpu.exclusive_addr = walzer32_core::INVALID_RESERVATION;
+                        cpu.set_reg(rd, 1); // CAS mismatch against intervening ordinary store
+                    }
                 } else {
                     cpu.exclusive_addr = walzer32_core::INVALID_RESERVATION;
                     cpu.set_reg(rd, 1); // 1 indicates exclusive reservation failed
@@ -3441,11 +3479,11 @@ impl Interpreter {
         }
     }
 
-    fn eval_op2(cpu: &CpuState, op2: Operand2) -> u32 {
+    fn eval_op2(cpu: &CpuState, op2: Operand2, pc_read_val: u32) -> u32 {
         match op2 {
             Operand2::Imm(val) => val,
             Operand2::Reg { rm, shift } => {
-                let val = cpu.reg(rm);
+                let val = if rm.is_pc() { pc_read_val } else { cpu.reg(rm) };
                 let amt = match shift.amount {
                     ShiftAmount::Imm(imm) => imm as u32,
                     ShiftAmount::Reg(r) => cpu.reg(r) & 0xFF,
@@ -3866,5 +3904,68 @@ mod tests {
             *slot = f32::from_bits(bits);
         }
         assert_eq!(out, [20.0, 80.0, 180.0, 320.0]);
+    }
+
+    #[test]
+    fn test_thumb_orn_with_aliased_destination() {
+        let mut cpu = CpuState::new();
+        let pc = GuestAddr::new(0x1000);
+        let mut mem = FlatMemory::new(pc, 0x100);
+        mem.write_u16(pc, 0xea60).unwrap(); // ORN r0, r0, r1
+        mem.write_u16(pc.add(2), 0x0001).unwrap();
+        cpu.set_thumb(true);
+        cpu.set_pc(pc);
+        cpu.set_reg(Reg::R0, 0x0000_0012);
+        cpu.set_reg(Reg::R1, 0x00ff_00ff);
+        let flags = cpu.cpsr;
+        Interpreter::step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.reg(Reg::R0), 0xff00_ff12);
+        assert_eq!(cpu.pc(), pc.add(4));
+        assert_eq!(cpu.cpsr, flags);
+    }
+
+    #[test]
+    fn test_interp_str_post_index_same_reg_stores_old_value() {
+        let mut cpu = CpuState::new();
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x2000);
+
+        // ARM: STR r0, [r0], #4 -> 0xE480_0004
+        mem.write_u32(GuestAddr::new(0x1000), 0xE480_0004).unwrap();
+        cpu.set_reg(Reg::R0, 0x1500);
+        cpu.set_pc(GuestAddr::new(0x1000));
+
+        Interpreter::step(&mut cpu, &mut mem).unwrap();
+
+        assert_eq!(mem.read_u32(GuestAddr::new(0x1500)).unwrap(), 0x1500);
+        assert_eq!(cpu.reg(Reg::R0), 0x1504);
+    }
+
+    #[test]
+    fn test_interp_thumb_adr_aligns_pc_at_4n_plus_2() {
+        let mut cpu = CpuState::new();
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x1000);
+
+        // 0x1002: ADR r2, #64 (0xA210) -> Align(0x1002 + 4, 4) + 64 = 0x1004 + 64 = 0x1044
+        // 0x1004: ADR.W r3, #-4 (0xF2AF 0x0304) -> Align(0x1004 + 4, 4) - 4 = 0x1004
+        // 0x100A: ADD r0, pc (0x4478) -> r0 + (0x100A + 4) = r0 + 0x100E (unaligned!)
+        mem.write_u16(GuestAddr::new(0x1002), 0xA210).unwrap();
+        mem.write_u16(GuestAddr::new(0x1004), 0xF2AF).unwrap();
+        mem.write_u16(GuestAddr::new(0x1006), 0x0304).unwrap();
+        mem.write_u16(GuestAddr::new(0x1008), 0xBF00).unwrap(); // NOP
+        mem.write_u16(GuestAddr::new(0x100A), 0x4478).unwrap();
+
+        cpu.set_thumb(true);
+        cpu.set_reg(Reg::R0, 0x2000);
+        cpu.set_pc(GuestAddr::new(0x1002));
+
+        Interpreter::step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.reg(Reg::R2), 0x1044);
+
+        Interpreter::step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.reg(Reg::R3), 0x1004);
+
+        Interpreter::step(&mut cpu, &mut mem).unwrap(); // NOP
+        Interpreter::step(&mut cpu, &mut mem).unwrap(); // ADD r0, pc
+        assert_eq!(cpu.reg(Reg::R0), 0x300E);
     }
 }

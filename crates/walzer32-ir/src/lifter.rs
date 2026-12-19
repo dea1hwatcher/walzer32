@@ -109,12 +109,19 @@ impl Lifter {
                             }
                         }
                         BranchTarget::Reg(r) => {
+                            let fallthrough = if is_thumb { GuestAddr::new(next_pc.as_u32() | 1) } else { next_pc };
                             if link {
-                                let ret_addr = if is_thumb {
-                                    next_pc.as_u32() | 1
-                                } else {
-                                    next_pc.as_u32()
-                                };
+                                block.is_call = true;
+                                let ret_addr = fallthrough.as_u32();
+                                if r == Reg::LR {
+                                    block.exit = BlockExit::IndirectLink {
+                                        cond: inst.cond,
+                                        rm: r,
+                                        ret_addr,
+                                        fallthrough,
+                                    };
+                                    break;
+                                }
                                 block.insts.push(ArmInst::new(
                                     inst.cond,
                                     Op::Alu {
@@ -134,7 +141,7 @@ impl Lifter {
                                 block.exit = BlockExit::IndirectCond {
                                     cond: inst.cond,
                                     rm: r,
-                                    fallthrough: if is_thumb { GuestAddr::new(next_pc.as_u32() | 1) } else { next_pc },
+                                    fallthrough,
                                 };
                             }
                             break;
@@ -176,13 +183,19 @@ impl Lifter {
                 }
                 Op::BranchExchange { link, rm } => {
                     // BX / BLX
+                    let fallthrough = if is_thumb { GuestAddr::new(next_pc.as_u32() | 1) } else { next_pc };
                     if link {
                         block.is_call = true;
-                        let ret_addr = if is_thumb {
-                            next_pc.as_u32() | 1
-                        } else {
-                            next_pc.as_u32()
-                        };
+                        let ret_addr = fallthrough.as_u32();
+                        if rm == Reg::LR {
+                            block.exit = BlockExit::IndirectLink {
+                                cond: inst.cond,
+                                rm,
+                                ret_addr,
+                                fallthrough,
+                            };
+                            break;
+                        }
                         block.insts.push(ArmInst::new(
                             inst.cond,
                             Op::Alu {
@@ -196,13 +209,30 @@ impl Lifter {
                         ));
                         block.inst_addrs.push(cur_pc);
                     }
-                    if inst.cond.is_always() {
+                    if rm == Reg::PC {
+                        // ARMv7 BX PC / BLX PC reads Align(PC, 4) where PC = cur_pc + 4 (Thumb) or cur_pc + 8 (ARM).
+                        // Bit 0 is always 0, so the branch switches to ARM mode at that aligned target.
+                        let target_addr = GuestAddr::new(if is_thumb {
+                            (cur_pc.as_u32().wrapping_add(4)) & !3
+                        } else {
+                            (cur_pc.as_u32().wrapping_add(8)) & !3
+                        });
+                        if inst.cond.is_always() {
+                            block.exit = BlockExit::Direct(target_addr);
+                        } else {
+                            block.exit = BlockExit::BranchCond {
+                                cond: inst.cond,
+                                target: target_addr,
+                                fallthrough,
+                            };
+                        }
+                    } else if inst.cond.is_always() {
                         block.exit = BlockExit::Indirect(rm);
                     } else {
                         block.exit = BlockExit::IndirectCond {
                             cond: inst.cond,
                             rm,
-                            fallthrough: if is_thumb { GuestAddr::new(next_pc.as_u32() | 1) } else { next_pc },
+                            fallthrough,
                         };
                     }
                     break;
@@ -371,5 +401,23 @@ mod tests {
         assert_eq!(block.insts[3].cond, Cond::NE);
         // Inst 4: After IT block
         assert_eq!(block.insts[4].cond, Cond::AL);
+    }
+
+    #[test]
+    fn test_lift_blx_lr_emits_indirect_link() {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x4000), 0x1000);
+        // ARM: BLX lr = 0xE12FFF3E
+        mem.write_u32(GuestAddr::new(0x4000), 0xE12F_FF3E).unwrap();
+
+        let block = Lifter::lift_block(&mem, GuestAddr::new(0x4000), false).unwrap();
+        assert_eq!(
+            block.exit,
+            BlockExit::IndirectLink {
+                cond: Cond::AL,
+                rm: Reg::LR,
+                ret_addr: 0x4004,
+                fallthrough: GuestAddr::new(0x4004),
+            }
+        );
     }
 }
