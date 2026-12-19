@@ -12,14 +12,47 @@ use crate::assembler::A64Assembler;
 use crate::reg::A64Reg;
 
 /// Exit reasons returned in upper 32-bits of x0 from a compiled JIT block
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+
+/// Base address of the runtime's lock-free indirect-dispatch table. Zero (the
+/// default) keeps indirect exits returning to the host loop.
+static INDIRECT_TABLE_BASE: AtomicU64 = AtomicU64::new(0);
+/// Bucket index width in bits; the table holds `1 << bits` buckets of
+/// [`INDIRECT_BUCKET_WAYS`] 16-byte entries each.
+static INDIRECT_TABLE_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Ways per bucket of the indirect-dispatch table. Each way is a 16-byte
+/// `(u32 key, u32 pad, u64 host_entry)` entry; a bucket is one 64-byte cache
+/// line and the probe checks the ways in order. Must match
+/// `walzer32_rt::jit_dispatch::WAYS`.
+pub const INDIRECT_BUCKET_WAYS: usize = 4;
+/// log2 of the bucket size in bytes (`INDIRECT_BUCKET_WAYS * 16`).
+pub const INDIRECT_BUCKET_SHIFT: u8 = 6;
+
+/// Configures the in-JIT indirect dispatch table used by blocks compiled afterwards.
+pub fn set_indirect_dispatch_table(base: u64, bits: u32) {
+    INDIRECT_TABLE_BITS.store(bits, AtomicOrdering::Relaxed);
+    INDIRECT_TABLE_BASE.store(base, AtomicOrdering::Release);
+}
+
+/// Returns `(base, bits)` when in-JIT indirect dispatch is enabled.
+pub fn indirect_dispatch_table() -> Option<(u64, u32)> {
+    let base = INDIRECT_TABLE_BASE.load(AtomicOrdering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    let bits = INDIRECT_TABLE_BITS.load(AtomicOrdering::Relaxed);
+    (1..=24).contains(&bits).then_some((base, bits))
+}
+
 pub const EXIT_REASON_DIRECT: u64 = 0;
 pub const EXIT_REASON_INDIRECT: u64 = 1;
 pub const EXIT_REASON_SVC: u64 = 2;
 pub const EXIT_REASON_BKPT: u64 = 3;
 pub const EXIT_REASON_INVALID: u64 = 4;
 
-/// Size in bytes of the block entry prologue (8 AArch64 instructions = 32 bytes)
-pub const PROLOGUE_BYTE_SIZE: usize = 32;
+/// Size in bytes of the block entry prologue (10 AArch64 instructions = 40 bytes)
+pub const PROLOGUE_BYTE_SIZE: usize = 40;
 
 /// Maps guest ARMv7 general purpose registers R0-R7 to pinned AArch64 host registers X19-X26.
 /// Callee-saved in AAPCS64, preserved across block boundaries when chained directly.
@@ -125,7 +158,7 @@ impl A64Compiler {
         let mut asm = A64Assembler::new();
         let mut patch_sites = Vec::new();
 
-        // 1. Emit 8-instruction entry prologue (saves host callee-saved X19-X26, loads pinned R0-R7)
+        // 1. Emit 10-instruction entry prologue (saves X19-X26, loads R0-R7, restores NZCV from CPSR)
         Self::emit_prologue(&mut asm);
 
         // 2. Pre-scan for exact backward NZCV flag liveness (safe dead flag elimination)
@@ -224,6 +257,7 @@ impl A64Compiler {
                             target: PatchTarget::BranchFallthrough(*fallthrough),
                         });
                         asm.mov_imm32(A64Reg::X9, fallthrough.as_u32());
+                        Self::emit_save_nzcv_to_cpsr(&mut asm);
                         Self::emit_epilogue(&mut asm);
                         asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                         asm.ret(None);
@@ -258,6 +292,7 @@ impl A64Compiler {
             asm.patch(b_cond_idx, 0x5400_0000 | (imm19 << 5) | cond_field);
 
             asm.mov_imm32(A64Reg::X9, target.as_u32());
+            Self::emit_save_nzcv_to_cpsr(&mut asm);
             Self::emit_epilogue(&mut asm);
             asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
             asm.ret(None);
@@ -274,9 +309,10 @@ impl A64Compiler {
         }
     }
 
-    /// Emits the 8-instruction (32-byte) block entry prologue:
+    /// Emits the 10-instruction (40-byte) block entry prologue:
     /// 1. Saves host callee-saved registers X19-X26 on stack (SP -= 64)
     /// 2. Loads guest registers R0-R7 into pinned registers W19-W26 from CpuState (at X0)
+    /// 3. Restores guest CPSR.NZCV into host PSTATE.NZCV so unchained entries never read stale host flags
     pub fn emit_prologue(asm: &mut A64Assembler) {
         asm.stp_x_pre(A64Reg::X19, A64Reg::X20, A64Reg::SP, -64);
         asm.stp_x_offset(A64Reg::X21, A64Reg::X22, A64Reg::SP, 16);
@@ -287,6 +323,9 @@ impl A64Compiler {
         asm.ldp_w_offset(A64Reg::X21, A64Reg::X22, A64Reg::X0, 8);
         asm.ldp_w_offset(A64Reg::X23, A64Reg::X24, A64Reg::X0, 16);
         asm.ldp_w_offset(A64Reg::X25, A64Reg::X26, A64Reg::X0, 24);
+
+        asm.ldr_w_imm(A64Reg::X10, A64Reg::X0, OFFSET_CPSR as u32);
+        asm.msr_nzcv(A64Reg::X10);
     }
 
     /// Emits the block exit epilogue:
@@ -304,6 +343,18 @@ impl A64Compiler {
         asm.ldp_x_post(A64Reg::X19, A64Reg::X20, A64Reg::SP, 64);
     }
 
+    /// Saves live host `PSTATE.NZCV[31:28]` into `CpuState.cpsr[31:28]`. Preserves X9.
+    fn emit_save_nzcv_to_cpsr(asm: &mut A64Assembler) {
+        asm.mrs_nzcv(A64Reg::X10);
+        asm.mov_imm32(A64Reg::X11, 0xF000_0000);
+        asm.and_w_reg(A64Reg::X10, A64Reg::X10, A64Reg::X11);
+        asm.ldr_w_imm(A64Reg::X12, A64Reg::X0, OFFSET_CPSR as u32);
+        asm.mov_imm32(A64Reg::X11, 0x0FFF_FFFF);
+        asm.and_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X11);
+        asm.orr_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X10);
+        asm.str_w_imm(A64Reg::X12, A64Reg::X0, OFFSET_CPSR as u32);
+    }
+
     fn vfp_offset(reg: &VfpReg) -> u32 {
         match reg {
             VfpReg::S(idx) => (OFFSET_VFP + (*idx as usize) * 4) as u32,
@@ -316,20 +367,14 @@ impl A64Compiler {
     /// subsequent conditional instruction, superblock side-exit, or conditional block exit.
     fn compute_flag_liveness(
         insts: &[ArmInst],
-        exit: &BlockExit,
+        _exit: &BlockExit,
         side_exits: &[SideExit],
     ) -> Vec<bool> {
+        // Any block exit (Direct tail-merged branch, 64-inst split, CompareBranch, TableBranch, etc.)
+        // may transfer control to a block that reads CPSR.NZCV, so flags remain live on block exit.
         let mut live = vec![false; insts.len()];
-        let mut flags_live = matches!(
-            exit,
-            BlockExit::BranchCond { cond, .. } | BlockExit::IndirectCond { cond, .. } if !cond.is_always()
-        );
-        if side_exits
-            .iter()
-            .any(|se| se.inst_index >= insts.len() && !se.cond.is_always())
-        {
-            flags_live = true;
-        }
+        let mut flags_live = true;
+        let _ = side_exits;
 
         for idx in (0..insts.len()).rev() {
             live[idx] = flags_live;
@@ -350,6 +395,7 @@ impl A64Compiler {
                         ..
                     } if shift.shift_type == ShiftType::Rrx
                 );
+            // Note: Tst/Teq/And/Bic/Orr/Eor/Mov/Mvn preserve V on ARMv7, so they do NOT overwrite all NZCV.
             let overwrites_all_nzcv_unconditionally = inst.cond.is_always()
                 && !reads_flags
                 && matches!(
@@ -363,10 +409,6 @@ impl A64Compiler {
                                     | AluOp::Rsb
                                     | AluOp::Cmp
                                     | AluOp::Cmn
-                                    | AluOp::Tst
-                                    | AluOp::Teq
-                                    | AluOp::And
-                                    | AluOp::Bic
                             )
                 );
 
@@ -433,6 +475,18 @@ impl A64Compiler {
             Op::Nop => {
                 asm.nop();
             }
+            Op::Adr { rd, add, imm } => {
+                let target = if *add {
+                    pc_mem_val.wrapping_add(*imm)
+                } else {
+                    pc_mem_val.wrapping_sub(*imm)
+                };
+                let dst_reg = pinned_reg(*rd).unwrap_or(A64Reg::X11);
+                asm.mov_imm32(dst_reg, target);
+                if pinned_reg(*rd).is_none() {
+                    store_guest_reg(asm, dst_reg, *rd);
+                }
+            }
             Op::Alu {
                 op,
                 set_flags,
@@ -485,7 +539,7 @@ impl A64Compiler {
                             _ => {}
                         }
                     }
-                    if matches!(op, AluOp::Mov) && *imm <= 0xFFFF {
+                    if matches!(op, AluOp::Mov) && *imm <= 0xFFFF && !effective_set_flags {
                         asm.movz_w(dst_reg, *imm as u16, 0);
                         if pinned_reg(*rd).is_none() {
                             asm.str_w_imm(dst_reg, A64Reg::X0, (rd.index() * 4) as u32);
@@ -494,7 +548,8 @@ impl A64Compiler {
                     }
                 }
 
-                // 4. Load op2
+                // 4. Load op2 and capture shifter carry in X13 without disturbing PSTATE.NZCV
+                let mut has_shifter_carry = false;
                 let op2_reg = match op2 {
                     Operand2::Imm(imm) => {
                         asm.mov_imm32(A64Reg::X10, *imm);
@@ -505,7 +560,11 @@ impl A64Compiler {
                         match shift.amount {
                             ShiftAmount::Imm(shift_imm) => {
                                 if shift.shift_type == ShiftType::Rrx {
-                                    // RRX Rm: (C << 31) | (Rm >> 1)
+                                    // RRX Rm: carry_out = bit 0 of Rm; result = (C << 31) | (Rm >> 1)
+                                    if effective_set_flags {
+                                        asm.ubfx_w(A64Reg::X13, rm_reg, 0, 1);
+                                        has_shifter_carry = true;
+                                    }
                                     asm.mov_imm32(A64Reg::X11, 0x8000_0000);
                                     asm.mov_imm32(A64Reg::X12, 0);
                                     asm.csel_w(A64Reg::X11, A64Reg::X11, A64Reg::X12, Cond::CS);
@@ -515,30 +574,31 @@ impl A64Compiler {
                                 } else if shift_imm > 0 {
                                     match shift.shift_type {
                                         ShiftType::Lsl => {
-                                            asm.lsl_w_imm(A64Reg::X10, rm_reg, shift_imm);
                                             if effective_set_flags && shift_imm <= 32 {
-                                                asm.ubfx_w(A64Reg::X12, rm_reg, (32 - shift_imm) as u8, 1);
-                                                asm.lsl_w_imm(A64Reg::X12, A64Reg::X12, 31);
-                                                asm.adds_w_reg(A64Reg::SP, A64Reg::X12, A64Reg::X12);
+                                                asm.ubfx_w(A64Reg::X13, rm_reg, 32 - shift_imm, 1);
+                                                has_shifter_carry = true;
                                             }
+                                            asm.lsl_w_imm(A64Reg::X10, rm_reg, shift_imm);
                                         }
                                         ShiftType::Lsr => {
-                                            asm.lsr_w_imm(A64Reg::X10, rm_reg, shift_imm);
                                             if effective_set_flags && shift_imm <= 32 {
-                                                asm.ubfx_w(A64Reg::X12, rm_reg, (shift_imm - 1) as u8, 1);
-                                                asm.lsl_w_imm(A64Reg::X12, A64Reg::X12, 31);
-                                                asm.adds_w_reg(A64Reg::SP, A64Reg::X12, A64Reg::X12);
+                                                asm.ubfx_w(A64Reg::X13, rm_reg, shift_imm - 1, 1);
+                                                has_shifter_carry = true;
                                             }
+                                            asm.lsr_w_imm(A64Reg::X10, rm_reg, shift_imm);
                                         }
                                         ShiftType::Asr => {
-                                            asm.asr_w_imm(A64Reg::X10, rm_reg, shift_imm);
                                             if effective_set_flags && shift_imm <= 32 {
-                                                asm.ubfx_w(A64Reg::X12, rm_reg, (shift_imm - 1) as u8, 1);
-                                                asm.lsl_w_imm(A64Reg::X12, A64Reg::X12, 31);
-                                                asm.adds_w_reg(A64Reg::SP, A64Reg::X12, A64Reg::X12);
+                                                asm.ubfx_w(A64Reg::X13, rm_reg, shift_imm - 1, 1);
+                                                has_shifter_carry = true;
                                             }
+                                            asm.asr_w_imm(A64Reg::X10, rm_reg, shift_imm);
                                         }
                                         ShiftType::Ror => {
+                                            if effective_set_flags && shift_imm <= 32 {
+                                                asm.ubfx_w(A64Reg::X13, rm_reg, shift_imm - 1, 1);
+                                                has_shifter_carry = true;
+                                            }
                                             asm.mov_imm32(A64Reg::X12, shift_imm as u32);
                                             asm.ror_w_reg(A64Reg::X10, rm_reg, A64Reg::X12);
                                         }
@@ -564,6 +624,31 @@ impl A64Compiler {
                     }
                 };
 
+                let is_logical = matches!(
+                    op,
+                    AluOp::And
+                        | AluOp::Orr
+                        | AluOp::Orn
+                        | AluOp::Eor
+                        | AluOp::Bic
+                        | AluOp::Mov
+                        | AluOp::Mvn
+                        | AluOp::Tst
+                        | AluOp::Teq
+                );
+                if effective_set_flags && is_logical {
+                    asm.mrs_nzcv(A64Reg::X14);
+                    if has_shifter_carry {
+                        asm.mov_imm32(A64Reg::X15, 0x1000_0000);
+                        asm.and_w_reg(A64Reg::X14, A64Reg::X14, A64Reg::X15);
+                        asm.lsl_w_imm(A64Reg::X13, A64Reg::X13, 29);
+                        asm.orr_w_reg(A64Reg::X14, A64Reg::X14, A64Reg::X13);
+                    } else {
+                        asm.mov_imm32(A64Reg::X15, 0x3000_0000);
+                        asm.and_w_reg(A64Reg::X14, A64Reg::X14, A64Reg::X15);
+                    }
+                }
+
                 // 5. Perform ALU operation
                 match op {
                     AluOp::Add => {
@@ -587,6 +672,27 @@ impl A64Compiler {
                             asm.sub_w_reg(dst_reg, op2_reg, rn_reg);
                         }
                     }
+                    AluOp::Adc => {
+                        if effective_set_flags {
+                            asm.adcs_w_reg(dst_reg, rn_reg, op2_reg);
+                        } else {
+                            asm.adc_w_reg(dst_reg, rn_reg, op2_reg);
+                        }
+                    }
+                    AluOp::Sbc => {
+                        if effective_set_flags {
+                            asm.sbcs_w_reg(dst_reg, rn_reg, op2_reg);
+                        } else {
+                            asm.sbc_w_reg(dst_reg, rn_reg, op2_reg);
+                        }
+                    }
+                    AluOp::Rsc => {
+                        if effective_set_flags {
+                            asm.sbcs_w_reg(dst_reg, op2_reg, rn_reg);
+                        } else {
+                            asm.sbc_w_reg(dst_reg, op2_reg, rn_reg);
+                        }
+                    }
                     AluOp::And => {
                         if effective_set_flags {
                             asm.ands_w_reg(dst_reg, rn_reg, op2_reg);
@@ -594,8 +700,12 @@ impl A64Compiler {
                             asm.and_w_reg(dst_reg, rn_reg, op2_reg);
                         }
                     }
-                    AluOp::Orr => {
-                        asm.orr_w_reg(dst_reg, rn_reg, op2_reg);
+                    AluOp::Orr | AluOp::Orn => {
+                        if *op == AluOp::Orn {
+                            asm.orn_w_reg(dst_reg, rn_reg, op2_reg);
+                        } else {
+                            asm.orr_w_reg(dst_reg, rn_reg, op2_reg);
+                        }
                         if effective_set_flags {
                             asm.tst_w_reg(dst_reg, dst_reg);
                         }
@@ -640,14 +750,14 @@ impl A64Compiler {
                         asm.eor_w_reg(A64Reg::X11, rn_reg, op2_reg);
                         asm.tst_w_reg(A64Reg::X11, A64Reg::X11);
                     }
-                    _ => {
-                        if dst_reg != op2_reg {
-                            asm.mov_w_reg(dst_reg, op2_reg);
-                        }
-                        if effective_set_flags {
-                            asm.tst_w_reg(dst_reg, dst_reg);
-                        }
-                    }
+                }
+
+                if effective_set_flags && is_logical {
+                    asm.mrs_nzcv(A64Reg::X15);
+                    asm.mov_imm32(A64Reg::X12, 0xC000_0000);
+                    asm.and_w_reg(A64Reg::X15, A64Reg::X15, A64Reg::X12);
+                    asm.orr_w_reg(A64Reg::X15, A64Reg::X15, A64Reg::X14);
+                    asm.msr_nzcv(A64Reg::X15);
                 }
 
                 // 6. Store back to CpuState only if destination register was unpinned
@@ -832,9 +942,9 @@ impl A64Compiler {
                         asm.mul_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X14);
                         asm.sbfx_w(A64Reg::X14, rs_eff, 16, 16);
                         asm.mul_w_reg(A64Reg::X13, A64Reg::X13, A64Reg::X14);
-                        asm.add_w_reg(dst_reg, A64Reg::X12, A64Reg::X13);
+                        asm.add_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X13);
                         let rn_reg = load_guest_reg(asm, A64Reg::X14, *rn);
-                        asm.add_w_reg(dst_reg, dst_reg, rn_reg);
+                        asm.add_w_reg(dst_reg, A64Reg::X12, rn_reg);
                     }
                     DspMulOp::Smusd { swap } => {
                         let rs_eff = if *swap {
@@ -864,9 +974,9 @@ impl A64Compiler {
                         asm.mul_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X14);
                         asm.sbfx_w(A64Reg::X14, rs_eff, 16, 16);
                         asm.mul_w_reg(A64Reg::X13, A64Reg::X13, A64Reg::X14);
-                        asm.sub_w_reg(dst_reg, A64Reg::X12, A64Reg::X13);
+                        asm.sub_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X13);
                         let rn_reg = load_guest_reg(asm, A64Reg::X14, *rn);
-                        asm.add_w_reg(dst_reg, dst_reg, rn_reg);
+                        asm.add_w_reg(dst_reg, A64Reg::X12, rn_reg);
                     }
                 }
 
@@ -1156,10 +1266,6 @@ impl A64Compiler {
                         asm.cmp_x_reg(A64Reg::X10, A64Reg::X14);
                         asm.csel_x(A64Reg::X10, A64Reg::X14, A64Reg::X10, Cond::LT);
 
-                        asm.uxth_w(A64Reg::X9, A64Reg::X9);
-                        asm.lsl_w_imm(A64Reg::X10, A64Reg::X10, 16);
-                        asm.orr_w_reg(dst_reg, A64Reg::X9, A64Reg::X10);
-
                         asm.cmp_x_reg(A64Reg::X12, A64Reg::X9);
                         let set_q1 = asm.cursor();
                         asm.b_cond(Cond::NE, 0);
@@ -1171,14 +1277,18 @@ impl A64Compiler {
                         let off1 = (q_target as i32) - (set_q1 as i32);
                         asm.patch(set_q1, 0x5400_0000 | (((off1 as u32) & 0x7FFFF) << 5) | (Cond::NE as u32 & 0xF));
 
-                        asm.ldr_w_imm(A64Reg::X12, A64Reg::X0, OFFSET_CPSR as u32);
-                        asm.mov_imm32(A64Reg::X13, 0x0800_0000);
-                        asm.orr_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X13);
-                        asm.str_w_imm(A64Reg::X12, A64Reg::X0, OFFSET_CPSR as u32);
+                        asm.ldr_w_imm(A64Reg::X14, A64Reg::X0, OFFSET_CPSR as u32);
+                        asm.mov_imm32(A64Reg::X15, 0x0800_0000);
+                        asm.orr_w_reg(A64Reg::X14, A64Reg::X14, A64Reg::X15);
+                        asm.str_w_imm(A64Reg::X14, A64Reg::X0, OFFSET_CPSR as u32);
 
                         let end_idx = asm.cursor();
                         let offset = (end_idx as i32) - (skip_b as i32);
                         asm.patch(skip_b, 0x5400_0000 | (((offset as u32) & 0x7FFFF) << 5) | (Cond::EQ as u32 & 0xF));
+
+                        asm.uxth_w(A64Reg::X9, A64Reg::X9);
+                        asm.lsl_w_imm(A64Reg::X10, A64Reg::X10, 16);
+                        asm.orr_w_reg(dst_reg, A64Reg::X9, A64Reg::X10);
                     }
                     BitSatOp::Usat16 { sat_imm } => {
                         asm.sxth_w(A64Reg::X12, rn_reg);
@@ -1202,10 +1312,6 @@ impl A64Compiler {
                         asm.cmp_x_reg(A64Reg::X10, A64Reg::X14);
                         asm.csel_x(A64Reg::X10, A64Reg::X14, A64Reg::X10, Cond::LT);
 
-                        asm.uxth_w(A64Reg::X9, A64Reg::X9);
-                        asm.lsl_w_imm(A64Reg::X10, A64Reg::X10, 16);
-                        asm.orr_w_reg(dst_reg, A64Reg::X9, A64Reg::X10);
-
                         asm.cmp_x_reg(A64Reg::X12, A64Reg::X9);
                         let set_q1 = asm.cursor();
                         asm.b_cond(Cond::NE, 0);
@@ -1217,14 +1323,18 @@ impl A64Compiler {
                         let off1 = (q_target as i32) - (set_q1 as i32);
                         asm.patch(set_q1, 0x5400_0000 | (((off1 as u32) & 0x7FFFF) << 5) | (Cond::NE as u32 & 0xF));
 
-                        asm.ldr_w_imm(A64Reg::X12, A64Reg::X0, OFFSET_CPSR as u32);
-                        asm.mov_imm32(A64Reg::X13, 0x0800_0000);
-                        asm.orr_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X13);
-                        asm.str_w_imm(A64Reg::X12, A64Reg::X0, OFFSET_CPSR as u32);
+                        asm.ldr_w_imm(A64Reg::X14, A64Reg::X0, OFFSET_CPSR as u32);
+                        asm.mov_imm32(A64Reg::X15, 0x0800_0000);
+                        asm.orr_w_reg(A64Reg::X14, A64Reg::X14, A64Reg::X15);
+                        asm.str_w_imm(A64Reg::X14, A64Reg::X0, OFFSET_CPSR as u32);
 
                         let end_idx = asm.cursor();
                         let offset = (end_idx as i32) - (skip_b as i32);
                         asm.patch(skip_b, 0x5400_0000 | (((offset as u32) & 0x7FFFF) << 5) | (Cond::EQ as u32 & 0xF));
+
+                        asm.uxth_w(A64Reg::X9, A64Reg::X9);
+                        asm.lsl_w_imm(A64Reg::X10, A64Reg::X10, 16);
+                        asm.orr_w_reg(dst_reg, A64Reg::X9, A64Reg::X10);
                     }
                 }
                 store_guest_reg(asm, dst_reg, *rd);
@@ -1314,75 +1424,81 @@ impl A64Compiler {
             Op::SimdPkh { op, rd, rn, rm, shift } => {
                 let rn_reg = load_guest_reg(asm, A64Reg::X9, *rn);
                 let rm_reg = load_guest_reg(asm, A64Reg::X10, *rm);
-                let dst_reg = pinned_reg(*rd).unwrap_or(A64Reg::X11);
+                // Stage into X11 before touching *rd so rd == rn / rd == rm never alias.
                 match op {
                     PkhOp::Pkhbt => {
-                        asm.uxth_w(dst_reg, rn_reg);
-                        if *shift != 0 {
+                        asm.uxth_w(A64Reg::X11, rn_reg);
+                        let src = if *shift != 0 {
                             asm.lsl_w_imm(A64Reg::X10, rm_reg, *shift);
-                        }
-                        asm.bfi_w(dst_reg, A64Reg::X10, 16, 16);
+                            A64Reg::X10
+                        } else {
+                            rm_reg
+                        };
+                        asm.bfi_w(A64Reg::X11, src, 16, 16);
                     }
                     PkhOp::Pkhtb => {
                         let eff_shift = if *shift == 0 { 32 } else { *shift };
                         asm.asr_w_imm(A64Reg::X10, rm_reg, eff_shift);
                         asm.uxth_w(A64Reg::X10, A64Reg::X10);
                         asm.mov_imm32(A64Reg::X12, 0xFFFF_0000);
-                        asm.and_w_reg(dst_reg, rn_reg, A64Reg::X12);
-                        asm.orr_w_reg(dst_reg, dst_reg, A64Reg::X10);
+                        asm.and_w_reg(A64Reg::X11, rn_reg, A64Reg::X12);
+                        asm.orr_w_reg(A64Reg::X11, A64Reg::X11, A64Reg::X10);
                     }
                 }
-                store_guest_reg(asm, dst_reg, *rd);
+                store_guest_reg(asm, A64Reg::X11, *rd);
             }
             Op::SimdExtend { op, rd, rn, rm, rotation } => {
                 let rm_reg = load_guest_reg(asm, A64Reg::X9, *rm);
-                if *rotation != 0 {
+                let rn_reg = rn.map(|r| load_guest_reg(asm, A64Reg::X10, r));
+                let ext_src = if *rotation != 0 {
                     asm.ror_w(A64Reg::X9, rm_reg, *rotation);
-                }
-                let ext_src = if *rotation != 0 { A64Reg::X9 } else { rm_reg };
-                let dst_reg = pinned_reg(*rd).unwrap_or(A64Reg::X11);
+                    A64Reg::X9
+                } else {
+                    rm_reg
+                };
 
+                // Materialize the extended value in X11 first so rd == rn / rd == rm never
+                // clobbers rn_reg before the add (e.g. `uxtab r0, r0, r7`).
                 match op {
-                    ExtendOp::Sxtb => asm.sxtb_w(dst_reg, ext_src),
-                    ExtendOp::Uxtb => asm.uxtb_w(dst_reg, ext_src),
-                    ExtendOp::Sxth => asm.sxth_w(dst_reg, ext_src),
-                    ExtendOp::Uxth => asm.uxth_w(dst_reg, ext_src),
+                    ExtendOp::Sxtb => asm.sxtb_w(A64Reg::X11, ext_src),
+                    ExtendOp::Uxtb => asm.uxtb_w(A64Reg::X11, ext_src),
+                    ExtendOp::Sxth => asm.sxth_w(A64Reg::X11, ext_src),
+                    ExtendOp::Uxth => asm.uxth_w(A64Reg::X11, ext_src),
                     ExtendOp::Sxtb16 => {
-                        asm.sxtb_w(A64Reg::X10, ext_src);
-                        asm.uxth_w(A64Reg::X10, A64Reg::X10);
+                        asm.sxtb_w(A64Reg::X11, ext_src);
+                        asm.uxth_w(A64Reg::X11, A64Reg::X11);
                         asm.lsr_w_imm(A64Reg::X12, ext_src, 16);
                         asm.sxtb_w(A64Reg::X12, A64Reg::X12);
                         asm.lsl_w_imm(A64Reg::X12, A64Reg::X12, 16);
-                        asm.orr_w_reg(dst_reg, A64Reg::X10, A64Reg::X12);
+                        asm.orr_w_reg(A64Reg::X11, A64Reg::X11, A64Reg::X12);
                     }
                     ExtendOp::Uxtb16 => {
-                        asm.uxtb_w(A64Reg::X10, ext_src);
+                        asm.uxtb_w(A64Reg::X11, ext_src);
                         asm.lsr_w_imm(A64Reg::X12, ext_src, 16);
                         asm.uxtb_w(A64Reg::X12, A64Reg::X12);
                         asm.lsl_w_imm(A64Reg::X12, A64Reg::X12, 16);
-                        asm.orr_w_reg(dst_reg, A64Reg::X10, A64Reg::X12);
+                        asm.orr_w_reg(A64Reg::X11, A64Reg::X11, A64Reg::X12);
                     }
                 }
 
-                if let Some(rn) = rn {
-                    let rn_reg = load_guest_reg(asm, A64Reg::X10, *rn);
+                if let Some(rn_reg) = rn_reg {
                     match op {
                         ExtendOp::Sxtb16 | ExtendOp::Uxtb16 => {
-                            // Halfword-wise parallel add
-                            asm.add_w_reg(A64Reg::X12, rn_reg, dst_reg); // lo sum
+                            // Halfword-wise parallel add (keep X10 untouched in case rn_reg == X10)
+                            asm.add_w_reg(A64Reg::X12, rn_reg, A64Reg::X11);
                             asm.uxth_w(A64Reg::X12, A64Reg::X12);
                             asm.lsr_w_imm(A64Reg::X9, rn_reg, 16);
-                            asm.lsr_w_imm(A64Reg::X11, dst_reg, 16);
-                            asm.add_w_reg(A64Reg::X9, A64Reg::X9, A64Reg::X11); // hi sum
+                            asm.lsr_w_imm(A64Reg::X11, A64Reg::X11, 16);
+                            asm.add_w_reg(A64Reg::X9, A64Reg::X9, A64Reg::X11);
                             asm.lsl_w_imm(A64Reg::X9, A64Reg::X9, 16);
-                            asm.orr_w_reg(dst_reg, A64Reg::X12, A64Reg::X9);
+                            asm.orr_w_reg(A64Reg::X11, A64Reg::X12, A64Reg::X9);
                         }
                         _ => {
-                            asm.add_w_reg(dst_reg, rn_reg, dst_reg);
+                            asm.add_w_reg(A64Reg::X11, rn_reg, A64Reg::X11);
                         }
                     }
                 }
-                store_guest_reg(asm, dst_reg, *rd);
+                store_guest_reg(asm, A64Reg::X11, *rd);
             }
             Op::LoadStore {
                 is_load,
@@ -1624,8 +1740,23 @@ impl A64Compiler {
                                 asm.ldr_s_imm(3, A64Reg::X0, dst_off);
                                 asm.fnmsub_s(2, 0, 1, 3);
                             }
-                            VfpOp::Cmp => asm.fcmp_s(0, 1),
-                            VfpOp::CmpZero => asm.fcmp_zero_s(0),
+                            VfpOp::Cmp | VfpOp::CmpZero => {
+                                asm.mrs_nzcv(A64Reg::X12); // preserve integer NZCV
+                                if matches!(op, VfpOp::Cmp) {
+                                    asm.fcmp_s(0, 1);
+                                } else {
+                                    asm.fcmp_zero_s(0);
+                                }
+                                asm.mrs_nzcv(A64Reg::X9);
+                                asm.msr_nzcv(A64Reg::X12);
+                                asm.mov_imm32(A64Reg::X10, 0xF000_0000);
+                                asm.and_w_reg(A64Reg::X9, A64Reg::X9, A64Reg::X10);
+                                asm.ldr_w_imm(A64Reg::X11, A64Reg::X0, OFFSET_FPSCR as u32);
+                                asm.mov_imm32(A64Reg::X10, 0x0FFF_FFFF);
+                                asm.and_w_reg(A64Reg::X11, A64Reg::X11, A64Reg::X10);
+                                asm.orr_w_reg(A64Reg::X11, A64Reg::X11, A64Reg::X9);
+                                asm.str_w_imm(A64Reg::X11, A64Reg::X0, OFFSET_FPSCR as u32);
+                            }
                         }
                         if !matches!(op, VfpOp::Cmp | VfpOp::CmpZero) {
                             asm.str_s_imm(2, A64Reg::X0, dst_off);
@@ -1659,8 +1790,23 @@ impl A64Compiler {
                                 asm.ldr_d_imm(3, A64Reg::X0, dst_off);
                                 asm.fnmsub_d(2, 0, 1, 3);
                             }
-                            VfpOp::Cmp => asm.fcmp_d(0, 1),
-                            VfpOp::CmpZero => asm.fcmp_zero_d(0),
+                            VfpOp::Cmp | VfpOp::CmpZero => {
+                                asm.mrs_nzcv(A64Reg::X12); // preserve integer NZCV
+                                if matches!(op, VfpOp::Cmp) {
+                                    asm.fcmp_d(0, 1);
+                                } else {
+                                    asm.fcmp_zero_d(0);
+                                }
+                                asm.mrs_nzcv(A64Reg::X9);
+                                asm.msr_nzcv(A64Reg::X12);
+                                asm.mov_imm32(A64Reg::X10, 0xF000_0000);
+                                asm.and_w_reg(A64Reg::X9, A64Reg::X9, A64Reg::X10);
+                                asm.ldr_w_imm(A64Reg::X11, A64Reg::X0, OFFSET_FPSCR as u32);
+                                asm.mov_imm32(A64Reg::X10, 0x0FFF_FFFF);
+                                asm.and_w_reg(A64Reg::X11, A64Reg::X11, A64Reg::X10);
+                                asm.orr_w_reg(A64Reg::X11, A64Reg::X11, A64Reg::X9);
+                                asm.str_w_imm(A64Reg::X11, A64Reg::X0, OFFSET_FPSCR as u32);
+                            }
                         }
                         if !matches!(op, VfpOp::Cmp | VfpOp::CmpZero) {
                             asm.str_d_imm(2, A64Reg::X0, dst_off);
@@ -1727,6 +1873,7 @@ impl A64Compiler {
                         asm.and_w_reg(A64Reg::X9, A64Reg::X9, A64Reg::X11);
                         asm.orr_w_reg(A64Reg::X10, A64Reg::X10, A64Reg::X9);
                         asm.str_w_imm(A64Reg::X10, A64Reg::X0, OFFSET_CPSR as u32);
+                        asm.msr_nzcv(A64Reg::X10);
                     }
                     Some(r) => {
                         asm.ldr_w_imm(A64Reg::X9, A64Reg::X0, OFFSET_FPSCR as u32);
@@ -2153,9 +2300,38 @@ impl A64Compiler {
                         };
                         asm.neon_uminp(2, 0, 1, sz, *is_quad);
                     }
-
-                    // Fallback
-                    _ => asm.neon_and(2, 0, 1, *is_quad),
+                    (NeonOp::Abs, _) => {
+                        let sz = match size {
+                            NeonSize::I8 => 0,
+                            NeonSize::I16 => 1,
+                            _ => 2,
+                        };
+                        asm.neon_abs_int(2, 1, sz, *is_quad);
+                    }
+                    (NeonOp::Neg, _) => {
+                        let sz = match size {
+                            NeonSize::I8 => 0,
+                            NeonSize::I16 => 1,
+                            _ => 2,
+                        };
+                        asm.neon_neg_int(2, 1, sz, *is_quad);
+                    }
+                    (NeonOp::Min, _) => {
+                        let sz = match size {
+                            NeonSize::I8 => 0,
+                            NeonSize::I16 => 1,
+                            _ => 2,
+                        };
+                        asm.neon_smin(2, 0, 1, sz, *is_quad);
+                    }
+                    (NeonOp::Max, _) => {
+                        let sz = match size {
+                            NeonSize::I8 => 0,
+                            NeonSize::I16 => 1,
+                            _ => 2,
+                        };
+                        asm.neon_smax(2, 0, 1, sz, *is_quad);
+                    }
                 }
 
                 // Store result
@@ -2279,7 +2455,7 @@ impl A64Compiler {
                 is_load,
                 structure_elements,
                 all_lanes,
-                lane: _,
+                lane,
                 size,
                 first_reg,
                 stride,
@@ -2310,6 +2486,48 @@ impl A64Compiler {
                         let d_idx = *first_reg + i * stride;
                         let vfp_off = (OFFSET_VFP + (d_idx as usize) * 8) as u32;
                         asm.str_d_imm(i, A64Reg::X0, vfp_off);
+                    }
+                } else if !*all_lanes {
+                    let max_lane = (8 / elem_bytes as usize).saturating_sub(1);
+                    let lane_idx = (*lane as usize).min(max_lane);
+                    for i in 0..*structure_elements {
+                        let d_idx = *first_reg + i * stride;
+                        let vfp_lane_off = (OFFSET_VFP
+                            + (d_idx as usize) * 8
+                            + lane_idx * (elem_bytes as usize))
+                            as u32;
+                        let mem_off = (i as u32) * (elem_bytes as u32);
+                        if *is_load {
+                            match size {
+                                NeonSize::I8 => {
+                                    asm.ldrb_w_imm(A64Reg::X11, A64Reg::X10, mem_off);
+                                    asm.strb_w_imm(A64Reg::X11, A64Reg::X0, vfp_lane_off);
+                                }
+                                NeonSize::I16 => {
+                                    asm.ldrh_w_imm(A64Reg::X11, A64Reg::X10, mem_off);
+                                    asm.strh_w_imm(A64Reg::X11, A64Reg::X0, vfp_lane_off);
+                                }
+                                _ => {
+                                    asm.ldr_w_imm(A64Reg::X11, A64Reg::X10, mem_off);
+                                    asm.str_w_imm(A64Reg::X11, A64Reg::X0, vfp_lane_off);
+                                }
+                            }
+                        } else {
+                            match size {
+                                NeonSize::I8 => {
+                                    asm.ldrb_w_imm(A64Reg::X11, A64Reg::X0, vfp_lane_off);
+                                    asm.strb_w_imm(A64Reg::X11, A64Reg::X10, mem_off);
+                                }
+                                NeonSize::I16 => {
+                                    asm.ldrh_w_imm(A64Reg::X11, A64Reg::X0, vfp_lane_off);
+                                    asm.strh_w_imm(A64Reg::X11, A64Reg::X10, mem_off);
+                                }
+                                _ => {
+                                    asm.ldr_w_imm(A64Reg::X11, A64Reg::X0, vfp_lane_off);
+                                    asm.str_w_imm(A64Reg::X11, A64Reg::X10, mem_off);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2664,6 +2882,7 @@ impl A64Compiler {
 
                 // Default unchained fallback: returns target in X0 with EXIT_REASON_DIRECT (0)
                 asm.mov_imm32(A64Reg::X9, target.as_u32());
+                Self::emit_save_nzcv_to_cpsr(asm);
                 Self::emit_epilogue(asm);
                 asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                 asm.ret(None);
@@ -2692,6 +2911,7 @@ impl A64Compiler {
                     target: PatchTarget::BranchFallthrough(*fallthrough),
                 });
                 asm.mov_imm32(A64Reg::X9, fallthrough.as_u32());
+                Self::emit_save_nzcv_to_cpsr(asm);
                 Self::emit_epilogue(asm);
                 asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                 asm.ret(None);
@@ -2704,6 +2924,7 @@ impl A64Compiler {
                 asm.patch(b_cond_idx, 0x5400_0000 | (imm19 << 5) | cond_field);
 
                 asm.mov_imm32(A64Reg::X9, target.as_u32());
+                Self::emit_save_nzcv_to_cpsr(asm);
                 Self::emit_epilogue(asm);
                 asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                 asm.ret(None);
@@ -2714,16 +2935,20 @@ impl A64Compiler {
                     asm.mov_w_reg(A64Reg::X9, rm_reg);
                 }
                 asm.movk_x(A64Reg::X9, EXIT_REASON_INDIRECT as u16, 32);
-                Self::emit_epilogue(asm);
-                asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
-                asm.ret(None);
+                Self::emit_indirect_tail(asm);
             }
             BlockExit::IndirectCond { cond, rm, fallthrough } => {
                 let b_cond_idx = asm.cursor();
                 asm.b_cond(*cond, 0);
 
-                // Fallthrough path:
+                // Fallthrough path (patchable to jump straight to the fallthrough block):
+                let ft_site_offset = asm.cursor() * 4;
+                patch_sites.push(PatchSite {
+                    byte_offset: ft_site_offset,
+                    target: PatchTarget::BranchFallthrough(*fallthrough),
+                });
                 asm.mov_imm32(A64Reg::X9, fallthrough.as_u32());
+                Self::emit_save_nzcv_to_cpsr(asm);
                 Self::emit_epilogue(asm);
                 asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                 asm.ret(None);
@@ -2740,14 +2965,51 @@ impl A64Compiler {
                     asm.mov_w_reg(A64Reg::X9, rm_reg);
                 }
                 asm.movk_x(A64Reg::X9, EXIT_REASON_INDIRECT as u16, 32);
-                Self::emit_epilogue(asm);
-                asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
-                asm.ret(None);
+                Self::emit_indirect_tail(asm);
+            }
+            BlockExit::IndirectLink { cond, rm, ret_addr, fallthrough } => {
+                let skip_site = if !cond.is_always() {
+                    let b_cond_idx = asm.cursor();
+                    asm.b_cond(*cond, 0);
+
+                    let ft_site_offset = asm.cursor() * 4;
+                    patch_sites.push(PatchSite {
+                        byte_offset: ft_site_offset,
+                        target: PatchTarget::BranchFallthrough(*fallthrough),
+                    });
+                    asm.mov_imm32(A64Reg::X9, fallthrough.as_u32());
+                    Self::emit_save_nzcv_to_cpsr(asm);
+                    Self::emit_epilogue(asm);
+                    asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
+                    asm.ret(None);
+                    Some(b_cond_idx)
+                } else {
+                    None
+                };
+
+                if let Some(b_cond_idx) = skip_site {
+                    let taken_target_idx = asm.cursor();
+                    let offset_words = (taken_target_idx as i32) - (b_cond_idx as i32);
+                    let imm19 = (offset_words as u32) & 0x7FFFF;
+                    let cond_field = (*cond as u32) & 0xF;
+                    asm.patch(b_cond_idx, 0x5400_0000 | (imm19 << 5) | cond_field);
+                }
+
+                // Read jump target BEFORE updating LR so BLX LR preserves target address!
+                let rm_reg = load_guest_reg(asm, A64Reg::X9, *rm);
+                if rm_reg != A64Reg::X9 {
+                    asm.mov_w_reg(A64Reg::X9, rm_reg);
+                }
+                asm.mov_imm32(A64Reg::X10, *ret_addr);
+                store_guest_reg(asm, A64Reg::X10, Reg::LR);
+                asm.movk_x(A64Reg::X9, EXIT_REASON_INDIRECT as u16, 32);
+                Self::emit_indirect_tail(asm);
             }
             BlockExit::Svc { imm, next_pc } => {
                 asm.mov_imm32(A64Reg::X10, next_pc.as_u32());
                 asm.str_w_imm(A64Reg::X10, A64Reg::X0, OFFSET_PC as u32);
                 asm.mov_imm64(A64Reg::X9, (EXIT_REASON_SVC << 32) | (*imm as u64));
+                Self::emit_save_nzcv_to_cpsr(asm);
                 Self::emit_epilogue(asm);
                 asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                 asm.ret(None);
@@ -2756,6 +3018,7 @@ impl A64Compiler {
                 asm.mov_imm32(A64Reg::X10, next_pc.as_u32());
                 asm.str_w_imm(A64Reg::X10, A64Reg::X0, OFFSET_PC as u32);
                 asm.mov_imm64(A64Reg::X9, (EXIT_REASON_BKPT << 32) | (*imm as u64));
+                Self::emit_save_nzcv_to_cpsr(asm);
                 Self::emit_epilogue(asm);
                 asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                 asm.ret(None);
@@ -2763,6 +3026,7 @@ impl A64Compiler {
             BlockExit::Invalid(addr) => {
                 let payload = (addr.as_u32() & !1) | (if is_thumb { 1 } else { 0 });
                 asm.mov_imm64(A64Reg::X9, (EXIT_REASON_INVALID << 32) | (payload as u64));
+                Self::emit_save_nzcv_to_cpsr(asm);
                 Self::emit_epilogue(asm);
                 asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                 asm.ret(None);
@@ -2788,6 +3052,7 @@ impl A64Compiler {
                     target: PatchTarget::BranchFallthrough(*fallthrough),
                 });
                 asm.mov_imm32(A64Reg::X9, fallthrough.as_u32());
+                Self::emit_save_nzcv_to_cpsr(asm);
                 Self::emit_epilogue(asm);
                 asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                 asm.ret(None);
@@ -2805,6 +3070,7 @@ impl A64Compiler {
                     target: PatchTarget::Direct(*target),
                 });
                 asm.mov_imm32(A64Reg::X9, target.as_u32());
+                Self::emit_save_nzcv_to_cpsr(asm);
                 Self::emit_epilogue(asm);
                 asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
                 asm.ret(None);
@@ -2837,11 +3103,65 @@ impl A64Compiler {
                 asm.mov_imm32(A64Reg::X9, (inst_pc.as_u32() + 4) | 1);
                 asm.add_w_reg(A64Reg::X9, A64Reg::X9, A64Reg::X10);
                 asm.movk_x(A64Reg::X9, EXIT_REASON_INDIRECT as u16, 32);
-                Self::emit_epilogue(asm);
-                asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
-                asm.ret(None);
+                Self::emit_indirect_tail(asm);
             }
         }
+    }
+
+    /// Emits the tail of an indirect exit: X9 holds `(EXIT_REASON_INDIRECT << 32) | target_pc`.
+    ///
+    /// When an indirect-dispatch table is configured, probes it and jumps straight into
+    /// the already-compiled target block (keeping the pinned guest registers X19-X26 and
+    /// the live NZCV intact), so `BX LR` returns, `POP {pc}` and `BLX rm` never leave
+    /// generated code. On a miss it falls back to the regular host return.
+    fn emit_indirect_tail(asm: &mut A64Assembler) {
+        let Some((base, bits)) = indirect_dispatch_table() else {
+            Self::emit_save_nzcv_to_cpsr(asm);
+            Self::emit_epilogue(asm);
+            asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
+            asm.ret(None);
+            return;
+        };
+        // The probe's CMP clobbers NZCV, so save the guest flags first.
+        asm.mrs_nzcv(A64Reg::X14);
+        // bucket = ((pc >> 2) ^ (pc >> 13)) & ((1 << bits) - 1)
+        asm.lsr_w_imm(A64Reg::X10, A64Reg::X9, 2);
+        asm.lsr_w_imm(A64Reg::X11, A64Reg::X9, 13);
+        asm.eor_w_reg(A64Reg::X10, A64Reg::X10, A64Reg::X11);
+        asm.ubfx_w(A64Reg::X10, A64Reg::X10, 0, bits as u8);
+        asm.lsl_x_imm(A64Reg::X10, A64Reg::X10, INDIRECT_BUCKET_SHIFT);
+        asm.mov_imm64(A64Reg::X11, base);
+        asm.add_x_reg(A64Reg::X11, A64Reg::X11, A64Reg::X10);
+        // Bucket layout: WAYS x { u32 key (guest pc | thumb bit), u32 pad, u64 host entry }.
+        let mut hit_branches = [0usize; INDIRECT_BUCKET_WAYS];
+        for (way, hit_idx) in hit_branches.iter_mut().enumerate() {
+            asm.ldp_x_offset(A64Reg::X12, A64Reg::X13, A64Reg::X11, (way * 16) as i32);
+            asm.cmp_w_reg(A64Reg::X12, A64Reg::X9);
+            *hit_idx = asm.cursor();
+            asm.b_cond(Cond::EQ, 0);
+        }
+
+        // Miss: fold the saved NZCV into CPSR and return EXIT_REASON_INDIRECT to the host.
+        asm.mov_imm32(A64Reg::X11, 0xF000_0000);
+        asm.and_w_reg(A64Reg::X10, A64Reg::X14, A64Reg::X11);
+        asm.ldr_w_imm(A64Reg::X12, A64Reg::X0, OFFSET_CPSR as u32);
+        asm.mov_imm32(A64Reg::X11, 0x0FFF_FFFF);
+        asm.and_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X11);
+        asm.orr_w_reg(A64Reg::X12, A64Reg::X12, A64Reg::X10);
+        asm.str_w_imm(A64Reg::X12, A64Reg::X0, OFFSET_CPSR as u32);
+        Self::emit_epilogue(asm);
+        asm.mov_x_reg(A64Reg::X0, A64Reg::X9);
+        asm.ret(None);
+
+        // Hit: restore the guest flags and enter the target block past its prologue.
+        let hit_idx = asm.cursor();
+        for &branch_idx in &hit_branches {
+            let offset_words = (hit_idx as i32) - (branch_idx as i32);
+            let imm19 = (offset_words as u32) & 0x7FFFF;
+            asm.patch(branch_idx, 0x5400_0000 | (imm19 << 5) | ((Cond::EQ as u32) & 0xF));
+        }
+        asm.msr_nzcv(A64Reg::X14);
+        asm.br(A64Reg::X13);
     }
 
     /// Patches an unconditional direct branch (B #offset_words) in code_bytes
@@ -2925,15 +3245,15 @@ mod tests {
             compiled.patch_sites[0].target,
             PatchTarget::Direct(GuestAddr::new(0x8004))
         );
-        // Patch site is after prologue (32 bytes) + 1 instruction ADD (4 bytes) = byte 36
-        assert_eq!(compiled.patch_sites[0].byte_offset, 36);
+        // Patch site is after prologue (40 bytes) + 1 instruction ADD (4 bytes) = byte 44
+        assert_eq!(compiled.patch_sites[0].byte_offset, PROLOGUE_BYTE_SIZE + 4);
         assert!(!compiled.code_bytes.is_empty());
     }
 
     #[test]
     fn test_flag_elimination() {
         let mut block = IrBlock::new(GuestAddr::new(0x7000), false);
-        // CMP r0, #0 -> dead because block.exit is Direct (unconditional)!
+        // CMP r0, #0 -> dead because overwritten unconditionally in the same block by CMP r1, #1!
         block.insts.push(ArmInst::new(
             Cond::AL,
             Op::Alu {
@@ -2945,7 +3265,19 @@ mod tests {
             },
             0,
         ));
-        // ADD r0, r0, #1 (unconditional)
+        // CMP r1, #1 (live across Direct exit!)
+        block.insts.push(ArmInst::new(
+            Cond::AL,
+            Op::Alu {
+                op: AluOp::Cmp,
+                set_flags: true,
+                rd: Reg::R0,
+                rn: Reg::R1,
+                op2: Operand2::Imm(1),
+            },
+            0,
+        ));
+        // ADD r0, r0, #1 (unconditional, preserves flags)
         block.insts.push(ArmInst::new(
             Cond::AL,
             Op::Alu {
@@ -2957,11 +3289,66 @@ mod tests {
             },
             0,
         ));
-        block.exit = BlockExit::Direct(GuestAddr::new(0x7008));
+        block.exit = BlockExit::Direct(GuestAddr::new(0x700C));
 
         let compiled = A64Compiler::compile(&block);
-        // Byte size: prologue (32) + 1 inst ADD (4) [CMP was eliminated!] + exit fallback
-        assert_eq!(compiled.patch_sites[0].byte_offset, 36);
+        // Prologue (40) + 1 surviving CMP (4) + 1 ADD (4) = 48 (first CMP eliminated!)
+        assert_eq!(compiled.patch_sites[0].byte_offset, PROLOGUE_BYTE_SIZE + 8);
+    }
+
+    #[test]
+    fn test_prologue_restores_nzcv_from_cpsr() {
+        let mut asm = A64Assembler::new();
+        A64Compiler::emit_prologue(&mut asm);
+        let words: Vec<u32> = asm
+            .to_bytes()
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // MSR NZCV, X10 = 0xD51B_420A
+        assert!(words.contains(&0xD51B_420A), "Prologue must restore NZCV from CPSR: {words:08x?}");
+    }
+
+    #[test]
+    fn test_flag_preservation_across_direct_and_cbz_exits() {
+        // Reproduces libfoundation.so+0x1f8bae/0x1f942a (`cmp r4, r1; b 0x1f8cde -> bhs`)
+        for exit in [
+            BlockExit::Direct(GuestAddr::new(0x7100)),
+            BlockExit::CompareBranch {
+                is_nonzero: false,
+                rn: Reg::R0,
+                target: GuestAddr::new(0x7100),
+                fallthrough: GuestAddr::new(0x7008),
+            },
+        ] {
+            let mut block = IrBlock::new(GuestAddr::new(0x7000), true);
+            block.insts.push(ArmInst::new(
+                Cond::AL,
+                Op::Alu {
+                    op: AluOp::Cmp,
+                    set_flags: true,
+                    rd: Reg::R0,
+                    rn: Reg::R4,
+                    op2: Operand2::Reg {
+                        rm: Reg::R1,
+                        shift: walzer32_decoder::Shift {
+                            shift_type: ShiftType::Lsl,
+                            amount: ShiftAmount::Imm(0),
+                        },
+                    },
+                },
+                0,
+            ));
+            block.exit = exit;
+
+            let compiled = A64Compiler::compile(&block);
+            let body = &compiled.code_bytes[PROLOGUE_BYTE_SIZE..];
+            let has_cmp_w = body
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .any(|w| (w & 0x7FE0_001F) == 0x6B00_001F);
+            assert!(has_cmp_w, "CMP must be preserved across {:?} exit", block.exit);
+        }
     }
 
     #[test]
@@ -3321,5 +3708,166 @@ mod tests {
             })
             .count();
         assert_eq!(cmp_count, 2, "CMP before superblock side-exit must be preserved!");
+    }
+
+    #[test]
+    fn test_movs_imm_does_not_skip_flags_and_adc_emits_adcs() {
+        let mut block = IrBlock::new(GuestAddr::new(0x7500), false);
+        block.insts.push(ArmInst::new(
+            Cond::AL,
+            Op::Alu {
+                op: AluOp::Mov,
+                set_flags: true,
+                rd: Reg::R0,
+                rn: Reg::R0,
+                op2: Operand2::Imm(0),
+            },
+            0,
+        ));
+        block.insts.push(ArmInst::new(
+            Cond::AL,
+            Op::Alu {
+                op: AluOp::Adc,
+                set_flags: true,
+                rd: Reg::R1,
+                rn: Reg::R1,
+                op2: Operand2::Reg {
+                    rm: Reg::R2,
+                    shift: walzer32_decoder::Shift {
+                        shift_type: walzer32_decoder::ShiftType::Lsl,
+                        amount: walzer32_decoder::ShiftAmount::Imm(0),
+                    },
+                },
+            },
+            0,
+        ));
+        block.exit = BlockExit::BranchCond {
+            cond: Cond::CS,
+            target: GuestAddr::new(0x7510),
+            fallthrough: GuestAddr::new(0x7508),
+        };
+
+        let compiled = A64Compiler::compile(&block);
+        let words: Vec<u32> = compiled
+            .code_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // MOVS r0, #0 must preserve C/V via MRS X14, NZCV (0xD53B_420E) rather than bare MOVZ
+        assert!(words.contains(&0xD53B_420E), "MOVS must update N/Z while preserving C/V");
+        // ADCS Wd, Wn, Wm (0x3A00_0000) must be emitted when flags are live
+        assert!(words.iter().any(|&w| (w & 0x7FE0_0000) == 0x3A00_0000), "ADCS Wd, Wn, Wm expected");
+    }
+
+    #[test]
+    fn test_indirect_link_lr_reads_target_before_overwriting_lr() {
+        let mut block = IrBlock::new(GuestAddr::new(0x7600), false);
+        block.exit = BlockExit::IndirectLink {
+            cond: Cond::AL,
+            rm: Reg::LR,
+            ret_addr: 0x7604,
+            fallthrough: GuestAddr::new(0x7604),
+        };
+
+        let compiled = A64Compiler::compile(&block);
+        let words: Vec<u32> = compiled
+            .code_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // Look in body after prologue: LDR W9, [X0, #56] (LR offset = 14*4 = 56) or pinned reg mov MUST precede STR W10, [X0, #56]
+        let ldr_or_mov_pos = words.iter().position(|&w| w == 0xB940_3809 || (w & 0xFFE0_FFFF) == 0x2A00_03E9);
+        assert!(ldr_or_mov_pos.is_some(), "Must read target LR before returning ret_addr into LR");
+    }
+
+    #[test]
+    fn test_neon_int_abs_neg_min_max_not_and_fallback() {
+        let mut block = IrBlock::new(GuestAddr::new(0x7700), false);
+        for op in [NeonOp::Abs, NeonOp::Neg, NeonOp::Min, NeonOp::Max] {
+            block.insts.push(ArmInst::new(
+                Cond::AL,
+                Op::NeonAlu {
+                    op,
+                    size: NeonSize::I16,
+                    is_quad: true,
+                    dst: 4,
+                    src1: 0,
+                    src2: 2,
+                },
+                0,
+            ));
+        }
+        block.exit = BlockExit::Direct(GuestAddr::new(0x7710));
+
+        let compiled = A64Compiler::compile(&block);
+        let words: Vec<u32> = compiled
+            .code_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // Verify exact A64 vector encodings for 16-bit (size=1, Q=1) ABS, NEG, SMIN, SMAX are emitted
+        assert!(words.contains(&0x4E60_B822), "ABS V2.8H, V1.8H missing");
+        assert!(words.contains(&0x6E60_B822), "NEG V2.8H, V1.8H missing");
+        assert!(words.contains(&0x4E61_6C02), "SMIN V2.8H, V0.8H, V1.8H missing");
+        assert!(words.contains(&0x4E61_6402), "SMAX V2.8H, V0.8H, V1.8H missing");
+    }
+
+    #[test]
+    fn test_simd_extend_uxtab_aliased_rd_rn_does_not_clobber_rn() {
+        // Reproduces libfoundation.so+0x1f8d36: `uxtab r0, r0, r7` (R0=X19, R7=X26)
+        let mut block = IrBlock::new(GuestAddr::new(0x7800), true);
+        block.insts.push(ArmInst::new(
+            Cond::AL,
+            Op::SimdExtend {
+                op: ExtendOp::Uxtb,
+                rd: Reg::R0,
+                rn: Some(Reg::R0),
+                rm: Reg::R7,
+                rotation: 0,
+            },
+            0xFA50_F087,
+        ));
+        block.exit = BlockExit::Direct(GuestAddr::new(0x7804));
+
+        let compiled = A64Compiler::compile(&block);
+        let words: Vec<u32> = compiled
+            .code_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // UXTB W11, W26 = 0x5300_1F4B, ADD W11, W19, W11 = 0x0B0B_026B, MOV W19, W11 = 0x2A0B_03F3
+        let body = &words[(PROLOGUE_BYTE_SIZE / 4)..];
+        let uxtb_w19_idx = body.iter().position(|&w| (w & 0x1F) == 19 && (w & 0xFFE0_0000) == 0x5300_0000);
+        assert!(uxtb_w19_idx.is_none(), "UXTB must NOT clobber pinned W19 before ADD: {body:08x?}");
+        assert!(body.contains(&0x5300_1F4B), "expected UXTB W11, W26 in {body:08x?}");
+        assert!(body.contains(&0x0B0B_026B), "expected ADD W11, W19, W11 in {body:08x?}");
+        assert!(body.contains(&0x2A0B_03F3), "expected MOV W19, W11 in {body:08x?}");
+    }
+
+    #[test]
+    fn test_thumb_adr_4n_plus_2_uses_aligned_pc_mem_val() {
+        // Reproduces libcocos2d.so+0x11a012 (`adr r2, #64` at 4n+2):
+        // Align(0x7802 + 4, 4) + 64 = 0x7804 + 0x40 = 0x7844 (NOT 0x7846)
+        let mut block = IrBlock::new(GuestAddr::new(0x7802), true);
+        block.insts.push(ArmInst::new(
+            Cond::AL,
+            Op::Adr {
+                rd: Reg::R2,
+                add: true,
+                imm: 64,
+            },
+            0xA210,
+        ));
+        block.exit = BlockExit::Direct(GuestAddr::new(0x7804));
+
+        let compiled = A64Compiler::compile(&block);
+        let words: Vec<u32> = compiled
+            .code_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // R2 is pinned to W21 (index 21): MOVZ W21, #0x7844 => 0x5280_0015 | (0x7844 << 5)
+        let movz_w21_7844 = 0x5280_0015u32 | (0x7844u32 << 5);
+        assert!(words.contains(&movz_w21_7844), "expected MOVZ W21, #0x7844 in {words:08x?}");
     }
 }

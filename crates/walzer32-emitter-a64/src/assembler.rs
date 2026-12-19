@@ -158,6 +158,30 @@ impl A64Assembler {
         self.emit(inst);
     }
 
+    /// ADC Wd, Wn, Wm (Rd = Rn + Rm + C)
+    pub fn adc_w_reg(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
+        let inst = 0x1A00_0000 | (rm.index() << 16) | (rn.index() << 5) | rd.index();
+        self.emit(inst);
+    }
+
+    /// ADCS Wd, Wn, Wm (Rd = Rn + Rm + C, sets NZCV)
+    pub fn adcs_w_reg(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
+        let inst = 0x3A00_0000 | (rm.index() << 16) | (rn.index() << 5) | rd.index();
+        self.emit(inst);
+    }
+
+    /// SBC Wd, Wn, Wm (Rd = Rn - Rm - !C)
+    pub fn sbc_w_reg(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
+        let inst = 0x5A00_0000 | (rm.index() << 16) | (rn.index() << 5) | rd.index();
+        self.emit(inst);
+    }
+
+    /// SBCS Wd, Wn, Wm (Rd = Rn - Rm - !C, sets NZCV)
+    pub fn sbcs_w_reg(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
+        let inst = 0x7A00_0000 | (rm.index() << 16) | (rn.index() << 5) | rd.index();
+        self.emit(inst);
+    }
+
     /// CMP Wn, Wm -> SUBS WZR, Wn, Wm
     pub fn cmp_w_reg(&mut self, rn: A64Reg, rm: A64Reg) {
         self.subs_w_reg(A64Reg::SP, rn, rm);
@@ -190,6 +214,11 @@ impl A64Assembler {
     pub fn orr_w_reg(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
         let inst = 0x2A00_0000 | (rm.index() << 16) | (rn.index() << 5) | rd.index();
         self.emit(inst);
+    }
+
+    /// ORN Wd, Wn, Wm
+    pub fn orn_w_reg(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg) {
+        self.emit(0x2A20_0000 | (rm.index() << 16) | (rn.index() << 5) | rd.index());
     }
 
     /// MOV Wd, Wm -> ORR Wd, WZR, Wm
@@ -1159,6 +1188,38 @@ impl A64Assembler {
         self.emit(inst);
     }
 
+    /// ABS Vd, Vn (Vector signed integer absolute value)
+    pub fn neon_abs_int(&mut self, rd: u8, rn: u8, size: u8, is_quad: bool) {
+        assert!(rd < 32 && rn < 32 && size < 4);
+        let q = if is_quad { 1 << 30 } else { 0 };
+        let inst = 0x0E20_B800 | q | ((size as u32) << 22) | ((rn as u32) << 5) | (rd as u32);
+        self.emit(inst);
+    }
+
+    /// NEG Vd, Vn (Vector signed integer negate)
+    pub fn neon_neg_int(&mut self, rd: u8, rn: u8, size: u8, is_quad: bool) {
+        assert!(rd < 32 && rn < 32 && size < 4);
+        let q = if is_quad { 1 << 30 } else { 0 };
+        let inst = 0x2E20_B800 | q | ((size as u32) << 22) | ((rn as u32) << 5) | (rd as u32);
+        self.emit(inst);
+    }
+
+    /// SMIN Vd, Vn, Vm (Vector signed integer minimum)
+    pub fn neon_smin(&mut self, rd: u8, rn: u8, rm: u8, size: u8, is_quad: bool) {
+        assert!(rd < 32 && rn < 32 && rm < 32 && size < 3);
+        let q = if is_quad { 1 << 30 } else { 0 };
+        let inst = 0x0E20_6C00 | q | ((size as u32) << 22) | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32);
+        self.emit(inst);
+    }
+
+    /// SMAX Vd, Vn, Vm (Vector signed integer maximum)
+    pub fn neon_smax(&mut self, rd: u8, rn: u8, rm: u8, size: u8, is_quad: bool) {
+        assert!(rd < 32 && rn < 32 && rm < 32 && size < 3);
+        let q = if is_quad { 1 << 30 } else { 0 };
+        let inst = 0x0E20_6400 | q | ((size as u32) << 22) | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32);
+        self.emit(inst);
+    }
+
     /// SUB Vd.4S / Vd.2S, Vn, Vm (Vector 32-bit integer sub)
     pub fn neon_sub_int(&mut self, rd: u8, rn: u8, rm: u8, is_quad: bool) {
         assert!(rd < 32 && rn < 32 && rm < 32);
@@ -1844,6 +1905,18 @@ impl A64Assembler {
     /// MSR TPIDR_EL0, Xt (Write Thread ID Register)
     pub fn msr_tpidr_el0(&mut self, rt: A64Reg) {
         let inst = 0xD51B_D040 | rt.index();
+        self.emit(inst);
+    }
+
+    /// MRS Xt, NZCV (Read condition flags in bits [31:28])
+    pub fn mrs_nzcv(&mut self, rt: A64Reg) {
+        let inst = 0xD53B_4200 | rt.index();
+        self.emit(inst);
+    }
+
+    /// MSR NZCV, Xt (Write condition flags from bits [31:28])
+    pub fn msr_nzcv(&mut self, rt: A64Reg) {
+        let inst = 0xD51B_4200 | rt.index();
         self.emit(inst);
     }
 }
