@@ -2,6 +2,21 @@ use std::collections::HashMap;
 use walzer32_core::{GuestAddr, Memory, MemoryError, Reg};
 
 pub const JNI_SVC_MAGIC: u32 = 0x4A0000; // 'J' << 16
+// Private return stub after the 250 JNI entries, before the JavaVM table.
+const RETURN_FROM_BITMAP: u32 = 250;
+
+pub struct TextBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Optional binding for the Cocos-style createTextBitmap / nativeInitBitmapDC pair.
+pub struct TextBitmapBinding {
+    pub class: &'static str,
+    pub callback: GuestAddr,
+    pub render: Box<dyn Fn(&str, &str, [i32; 4]) -> Option<TextBitmap> + Send + Sync>,
+}
 
 pub const JNI_VERSION_1_1: u32 = 0x00010001;
 pub const JNI_VERSION_1_2: u32 = 0x00010002;
@@ -58,6 +73,10 @@ pub mod jni_idx {
     pub const CALL_VOID_METHOD: u32 = 61;
     pub const CALL_VOID_METHOD_A: u32 = 63;
     pub const CALL_NONVIRTUAL_OBJECT_METHOD: u32 = 64;
+    pub const CALL_NONVIRTUAL_INT_METHOD: u32 = 79;
+    pub const CALL_NONVIRTUAL_INT_METHOD_A: u32 = 81;
+    pub const CALL_NONVIRTUAL_VOID_METHOD: u32 = 91;
+    pub const CALL_NONVIRTUAL_VOID_METHOD_A: u32 = 93;
     pub const GET_FIELD_ID: u32 = 94;
     pub const GET_OBJECT_FIELD: u32 = 95;
     pub const GET_BOOLEAN_FIELD: u32 = 96;
@@ -218,6 +237,26 @@ pub struct DirectBufferInfo {
     pub capacity: usize,
 }
 
+/// Configuration of a bridged `android.media.AudioTrack` object (used by the
+/// OpenAL audiotrack backend to feed decoded PCM through JNI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioTrackConfig {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bytes_per_sample: u16,
+    pub buffer_bytes: usize,
+}
+
+/// Side effects of `android.media.AudioTrack` JNI calls, applied by the guest
+/// thread loop to the audio bridge after the JNI lock is released.
+#[derive(Debug, Clone)]
+pub enum AudioTrackEvent {
+    Play,
+    Pause,
+    Stop,
+    Write { config: AudioTrackConfig, data: Vec<u8> },
+}
+
 /// Manages JNI 32-bit environment, object handles, and JNI function trampolines
 pub struct JniBridge {
     pub env_ptr: GuestAddr,
@@ -237,19 +276,31 @@ pub struct JniBridge {
     pub field_descriptors: HashMap<u32, FieldDescriptor>,
     pub field_values: HashMap<(u32, u32), JniValue>,
     pub global_refs: HashMap<u32, u32>,
+    pub local_refs: HashMap<u32, u32>,
     pub registered_natives: Vec<RegisteredNativeMethod>,
     pub pending_registrations: Vec<PendingNativeRegistration>,
     pub host_objects: HashMap<u32, usize>,
     pub host_object_to_guest: HashMap<usize, u32>,
     pub string_heap_cur: GuestAddr,
+    pub string_heap_limit: GuestAddr,
     pub pending_exception: u32,
     /// Byte/Primitive arrays: handle -> (GuestAddr, element_count, element_size)
     pub arrays: HashMap<u32, (GuestAddr, usize, usize)>,
+    pub text_bitmap: Option<TextBitmapBinding>,
+    // The guest callback consumes these temporary byte[] via GetByteArrayRegion.
+    bitmap_pixels: HashMap<u32, Vec<u8>>,
     pub direct_buffers: HashMap<u32, DirectBufferInfo>,
+    pub audio_tracks: HashMap<u32, AudioTrackConfig>,
+    pub audio_track_events: Vec<AudioTrackEvent>,
     pub local_frames: Vec<Vec<u32>>,
     pub weak_global_refs: HashMap<u32, u32>,
     pub package_name: String,
+    pub app_label: String,
+    pub version_name: String,
     pub app_data_dir: String,
+    pub apk_path: String,
+    pub documents_dir: String,
+    pub tmp_dir: String,
 }
 
 impl JniBridge {
@@ -263,6 +314,7 @@ impl JniBridge {
         let vm_stubs_addr = base.add(3140);
 
         let string_heap_cur = base.add(4096);
+        let string_heap_limit = base.add(0x10_0000);
 
         let mut bridge = Self {
             env_ptr,
@@ -279,6 +331,7 @@ impl JniBridge {
             field_descriptors: HashMap::new(),
             field_values: HashMap::new(),
             global_refs: HashMap::new(),
+            local_refs: HashMap::new(),
             local_frames: vec![Vec::new()],
             weak_global_refs: HashMap::new(),
             registered_natives: Vec::new(),
@@ -286,11 +339,21 @@ impl JniBridge {
             host_objects: HashMap::new(),
             host_object_to_guest: HashMap::new(),
             string_heap_cur,
+            string_heap_limit,
             pending_exception: 0,
             arrays: HashMap::new(),
+            text_bitmap: None,
+            bitmap_pixels: HashMap::new(),
             direct_buffers: HashMap::new(),
+            audio_tracks: HashMap::new(),
+            audio_track_events: Vec::new(),
             package_name: "com.walzer32.app".to_string(),
+            app_label: "Walzer32 App".to_string(),
+            version_name: "1.0".to_string(),
             app_data_dir: "/data/data/com.walzer32.app/files".to_string(),
+            apk_path: String::new(),
+            documents_dir: "/data/data/com.walzer32.app/files".to_string(),
+            tmp_dir: "/data/data/com.walzer32.app/cache".to_string(),
         };
 
         bridge.init_default_environment();
@@ -326,6 +389,10 @@ impl JniBridge {
             mem.write_u32(stub_addr, svc_code)?;
             mem.write_u32(stub_addr.add(4), bx_lr)?;
         }
+
+        let resume = self.jni_stubs_addr.add(RETURN_FROM_BITMAP * 8);
+        mem.write_u32(resume, 0xEF00_0000 | JNI_SVC_MAGIC | RETURN_FROM_BITMAP)?;
+        mem.write_u32(resume.add(4), 0xE12F_FF1E)?; // BX lr
 
         // 3. Write vm_ptr -> vm_table_addr
         mem.write_u32(self.vm_ptr, self.vm_table_addr.as_u32())?;
@@ -409,6 +476,52 @@ impl JniBridge {
         Ok(true)
     }
 
+    fn start_text_bitmap(
+        &mut self,
+        cpu: &mut walzer32_core::CpuState,
+        mem: &mut impl Memory,
+    ) -> Result<bool, MemoryError> {
+        let Some(binding) = &self.text_bitmap else { return Ok(false) };
+        let Some(method) = self.methods.get(&cpu.reg(Reg::R2)) else { return Ok(false) };
+        if !method.is_static || method.name != "createTextBitmap"
+            || method.signature != "(Ljava/lang/String;Ljava/lang/String;IIII)V"
+            || self.classes.get(binding.class) != Some(&method.class_handle)
+            || cpu.reg(Reg::R1) != method.class_handle
+        {
+            return Ok(false);
+        }
+        // AAPCS32 varargs: r3 holds the first String, the rest are stack words.
+        let sp = GuestAddr::new(cpu.sp());
+        let Some(text) = self.strings.get(&cpu.reg(Reg::R3)) else { return Ok(false) };
+        let Some(font) = self.strings.get(&mem.read_u32(sp)?) else { return Ok(false) };
+        let mut args = [0; 4];
+        for (i, arg) in args.iter_mut().enumerate() {
+            *arg = mem.read_u32(sp.add(4 + i as u32 * 4))? as i32;
+        }
+        let Some(frame) = cpu.sp().checked_sub(8) else { return Ok(false) };
+        let Some(image) = (binding.render)(text, font, args) else { return Ok(false) };
+        let len = image.width.checked_mul(image.height).and_then(|n| n.checked_mul(4));
+        if image.pixels.is_empty() || len.map(|n| n as usize) != Some(image.pixels.len()) {
+            return Ok(false);
+        }
+        // Continue on the current guest thread. Recursing into the host session
+        // here would acquire its lock twice while the Java call is in progress.
+        let handle = self.next_handle;
+        mem.write_u32(GuestAddr::new(frame), handle)?;
+        mem.write_u32(GuestAddr::new(frame + 4), cpu.lr())?;
+        self.next_handle += 1;
+        self.bitmap_pixels.insert(handle, image.pixels);
+        cpu.set_sp(frame);
+        cpu.set_reg(Reg::R0, self.env_ptr.as_u32());
+        cpu.set_reg(Reg::R2, image.width);
+        cpu.set_reg(Reg::R3, image.height);
+        cpu.set_lr(self.jni_stubs_addr.add(RETURN_FROM_BITMAP * 8).as_u32());
+        let target = binding.callback.as_u32();
+        cpu.set_thumb(target & 1 != 0);
+        cpu.set_pc(GuestAddr::new(target & !1));
+        Ok(true)
+    }
+
     fn handle_jni_call(
         &mut self,
         func_idx: u32,
@@ -474,13 +587,21 @@ impl JniBridge {
                 let method_id = cpu.reg(Reg::R2);
                 let result = if let Some(desc) = self.methods.get(&method_id) {
                     if desc.name == "getPackageName" {
-                        let text = self.package_name.clone();
-                        let handle = self.intern_string(text);
-                        handle
+                        self.intern_string(self.package_name.clone())
+                    } else if desc.name == "getPackageDir" {
+                        self.intern_string(self.apk_path.clone())
+                    } else if desc.name == "getDocumentsDir" || desc.name == "getFilesDir" {
+                        self.intern_string(self.documents_dir.clone())
+                    } else if desc.name == "getTmpDir" || desc.name == "getCacheDir" {
+                        self.intern_string(self.tmp_dir.clone())
+                    } else if desc.name == "getAppLabel" {
+                        self.intern_string(self.app_label.clone())
+                    } else if desc.name == "getVersionName" {
+                        self.intern_string(self.version_name.clone())
                     } else if desc.name == "getAbsolutePath" || desc.name == "getPath" {
-                        let text = self.app_data_dir.clone();
-                        let handle = self.intern_string(text);
-                        handle
+                        self.intern_string(self.app_data_dir.clone())
+                    } else if desc.signature.ends_with("Ljava/lang/String;") {
+                        self.intern_string(String::new())
                     } else {
                         // Return dummy valid object handle
                         let handle = self.next_handle;
@@ -500,8 +621,31 @@ impl JniBridge {
             jni_idx::CALL_BYTE_METHOD | jni_idx::CALL_CHAR_METHOD | jni_idx::CALL_SHORT_METHOD => {
                 cpu.set_reg(Reg::R0, 0);
             }
-            jni_idx::CALL_INT_METHOD | jni_idx::CALL_INT_METHOD_A | jni_idx::CALL_STATIC_INT_METHOD => {
+            jni_idx::CALL_INT_METHOD | jni_idx::CALL_INT_METHOD_A => {
                 cpu.set_reg(Reg::R0, 0);
+            }
+            jni_idx::CALL_STATIC_INT_METHOD => {
+                let method_id = cpu.reg(Reg::R2);
+                let result = if self.methods.get(&method_id).is_some_and(|d| d.name == "getMinBufferSize") {
+                    // getMinBufferSize(sampleRate, channelConfig, audioFormat) -> bytes
+                    let sample_rate = cpu.reg(Reg::R3).clamp(8000, 192_000);
+                    let sp = GuestAddr::new(cpu.sp());
+                    let channel_cfg = mem.read_u32(sp)?;
+                    let format = mem.read_u32(sp.add(4))?;
+                    let channels: u32 = if channel_cfg == 2 || channel_cfg == 4 { 1 } else { 2 };
+                    let bytes_per_sample: u32 = match format {
+                        3 => 1, // ENCODING_PCM_8BIT
+                        4 => 4, // ENCODING_PCM_FLOAT
+                        _ => 2, // ENCODING_PCM_16BIT
+                    };
+                    let frame = channels * bytes_per_sample;
+                    // 50 ms of audio, rounded up to whole frames.
+                    let frames = (sample_rate * 50 / 1000).max(256);
+                    frames * frame
+                } else {
+                    0
+                };
+                cpu.set_reg(Reg::R0, result);
             }
             jni_idx::CALL_LONG_METHOD | jni_idx::CALL_LONG_METHOD_A | jni_idx::CALL_STATIC_LONG_METHOD => {
                 cpu.set_reg(Reg::R0, 0);
@@ -514,16 +658,98 @@ impl JniBridge {
                 cpu.set_reg(Reg::R0, 0);
                 cpu.set_reg(Reg::R1, 0);
             }
+            jni_idx::CALL_STATIC_VOID_METHOD if self.start_text_bitmap(cpu, mem)? => {}
+            RETURN_FROM_BITMAP => {
+                let sp = GuestAddr::new(cpu.sp());
+                let handle = mem.read_u32(sp)?;
+                let lr = mem.read_u32(sp.add(4))?;
+                if self.bitmap_pixels.remove(&handle).is_some() {
+                    cpu.set_sp(sp.add(8).as_u32());
+                    cpu.set_lr(lr);
+                }
+                cpu.set_reg(Reg::R0, 0);
+            }
             jni_idx::CALL_VOID_METHOD | jni_idx::CALL_VOID_METHOD_A | jni_idx::CALL_STATIC_VOID_METHOD => {
                 cpu.set_reg(Reg::R0, 0);
+            }
+            jni_idx::CALL_NONVIRTUAL_VOID_METHOD | jni_idx::CALL_NONVIRTUAL_VOID_METHOD_A => {
+                let obj = cpu.reg(Reg::R1);
+                let method_id = cpu.reg(Reg::R3);
+                if self.audio_tracks.contains_key(&obj) {
+                    if let Some(desc) = self.methods.get(&method_id) {
+                        match desc.name.as_str() {
+                            "play" => self.audio_track_events.push(AudioTrackEvent::Play),
+                            "pause" => self.audio_track_events.push(AudioTrackEvent::Pause),
+                            "stop" => self.audio_track_events.push(AudioTrackEvent::Stop),
+                            "release" => {
+                                self.audio_tracks.remove(&obj);
+                                self.audio_track_events.push(AudioTrackEvent::Stop);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                cpu.set_reg(Reg::R0, 0);
+            }
+            jni_idx::CALL_NONVIRTUAL_INT_METHOD => {
+                let obj = cpu.reg(Reg::R1);
+                let method_id = cpu.reg(Reg::R3);
+                let mut result = 0u32;
+                if let Some(desc) = self.methods.get(&method_id) {
+                    if desc.name == "write" {
+                        if let Some(&config) = self.audio_tracks.get(&obj) {
+                            // write(byte[] audioData, int offsetInBytes, int sizeInBytes) -> bytes written
+                            let sp = GuestAddr::new(cpu.sp());
+                            let array = mem.read_u32(sp)?;
+                            let offset = mem.read_u32(sp.add(4))? as usize;
+                            let size = mem.read_u32(sp.add(8))? as usize;
+                            if let Some(&(arr_addr, arr_len, _)) = self.arrays.get(&array) {
+                                if offset <= arr_len && offset + size <= arr_len {
+                                    let mut data = vec![0u8; size];
+                                    mem.read_bytes(arr_addr.add(offset as u32), &mut data)?;
+                                    if !data.is_empty() {
+                                        self.audio_track_events.push(AudioTrackEvent::Write { config, data });
+                                    }
+                                    result = size as u32;
+                                }
+                            }
+                        }
+                    }
+                }
+                cpu.set_reg(Reg::R0, result);
             }
 
             // ── Object lifecycle & Local Frames ──────────────────────────────
             jni_idx::NEW_OBJECT | jni_idx::NEW_OBJECT_A | jni_idx::ALLOC_OBJECT => {
+                let method_id = cpu.reg(Reg::R2);
+                let is_audio_track = self.methods.get(&method_id).is_some_and(|desc| {
+                    desc.name == "<init>"
+                        && self.class_name_for_handle(desc.class_handle) == Some("android/media/AudioTrack")
+                });
+                let audio_track = if is_audio_track {
+                    // AudioTrack(int streamType, int sampleRate, int channelConfig,
+                    //            int audioFormat, int bufferSizeInBytes, int mode)
+                    let sp = GuestAddr::new(cpu.sp());
+                    let sample_rate = mem.read_u32(sp)?;
+                    let channel_cfg = mem.read_u32(sp.add(4))?;
+                    let format = mem.read_u32(sp.add(8))?;
+                    let buffer_bytes = mem.read_u32(sp.add(12))? as usize;
+                    Some(AudioTrackConfig {
+                        sample_rate: sample_rate.clamp(8000, 192_000),
+                        channels: if channel_cfg == 2 || channel_cfg == 4 { 1 } else { 2 },
+                        bytes_per_sample: match format { 3 => 1, 4 => 4, _ => 2 },
+                        buffer_bytes,
+                    })
+                } else {
+                    None
+                };
                 let handle = self.next_handle;
                 self.next_handle += 1;
                 if let Some(frame) = self.local_frames.last_mut() {
                     frame.push(handle);
+                }
+                if let Some(cfg) = audio_track {
+                    self.audio_tracks.insert(handle, cfg);
                 }
                 cpu.set_reg(Reg::R0, handle);
             }
@@ -535,7 +761,13 @@ impl JniBridge {
             jni_idx::POP_LOCAL_FRAME => {
                 let result = cpu.reg(Reg::R1);
                 if self.local_frames.len() > 1 {
-                    self.local_frames.pop();
+                    if let Some(popped) = self.local_frames.pop() {
+                        for h in popped {
+                            if h != result {
+                                self.local_refs.remove(&h);
+                            }
+                        }
+                    }
                     if result != 0 {
                         if let Some(frame) = self.local_frames.last_mut() {
                             frame.push(result);
@@ -557,12 +789,13 @@ impl JniBridge {
                     if let Some(frame) = self.local_frames.last_mut() {
                         frame.push(handle);
                     }
-                    self.global_refs.insert(handle, obj);
+                    self.local_refs.insert(handle, obj);
                     cpu.set_reg(Reg::R0, handle);
                 }
             }
             jni_idx::DELETE_LOCAL_REF => {
                 let obj = cpu.reg(Reg::R1);
+                self.local_refs.remove(&obj);
                 if let Some(frame) = self.local_frames.last_mut() {
                     frame.retain(|&x| x != obj);
                 }
@@ -584,30 +817,46 @@ impl JniBridge {
             }
             jni_idx::NEW_WEAK_GLOBAL_REF => {
                 let obj = cpu.reg(Reg::R1);
-                if obj == 0 {
+                let resolved_obj = self
+                    .weak_global_refs
+                    .get(&obj)
+                    .copied()
+                    .or_else(|| self.global_refs.get(&obj).copied())
+                    .or_else(|| self.local_refs.get(&obj).copied())
+                    .unwrap_or(obj);
+                if resolved_obj == 0 {
                     cpu.set_reg(Reg::R0, 0);
                 } else {
-                    let weak_handle = self.next_handle;
+                    let weak_handle = 0x4000_0000 | self.next_handle;
                     self.next_handle += 1;
-                    self.weak_global_refs.insert(weak_handle, obj);
+                    self.weak_global_refs.insert(weak_handle, resolved_obj);
                     cpu.set_reg(Reg::R0, weak_handle);
                 }
             }
             jni_idx::DELETE_WEAK_GLOBAL_REF => {
                 let weak_handle = cpu.reg(Reg::R1);
-                self.weak_global_refs.insert(weak_handle, 0);
+                self.weak_global_refs.remove(&weak_handle);
                 cpu.set_reg(Reg::R0, 0);
             }
             jni_idx::IS_SAME_OBJECT => {
                 let ref1 = cpu.reg(Reg::R1);
                 let ref2 = cpu.reg(Reg::R2);
 
-                let obj1 = self.weak_global_refs.get(&ref1).copied()
-                    .or_else(|| self.global_refs.get(&ref1).copied())
-                    .unwrap_or(ref1);
-                let obj2 = self.weak_global_refs.get(&ref2).copied()
-                    .or_else(|| self.global_refs.get(&ref2).copied())
-                    .unwrap_or(ref2);
+                let resolve_obj = |h: u32| -> u32 {
+                    if h == 0 {
+                        0
+                    } else if (h & 0x4000_0000) != 0 {
+                        self.weak_global_refs.get(&h).copied().unwrap_or(0)
+                    } else {
+                        self.global_refs
+                            .get(&h)
+                            .copied()
+                            .or_else(|| self.local_refs.get(&h).copied())
+                            .unwrap_or(h)
+                    }
+                };
+                let obj1 = resolve_obj(ref1);
+                let obj2 = resolve_obj(ref2);
 
                 let same = (obj1 == obj2) || (ref1 == ref2);
                 cpu.set_reg(Reg::R0, if same { 1 } else { 0 });
@@ -623,15 +872,20 @@ impl JniBridge {
                 if let Some(&addr) = self.string_addrs.get(&string_handle) {
                     cpu.set_reg(Reg::R0, addr.as_u32());
                 } else if let Some(text) = self.strings.get(&string_handle).cloned() {
-                    let guest_str_addr = self.string_heap_cur;
-                    for (i, c) in text.encode_utf16().enumerate() {
-                        mem.write_u16(guest_str_addr.add((i * 2) as u32), c)?;
-                    }
                     let utf16_len = text.encode_utf16().count();
-                    mem.write_u16(guest_str_addr.add((utf16_len * 2) as u32), 0)?;
-                    self.string_heap_cur = guest_str_addr.add(((utf16_len * 2 + 7) & !3) as u32);
-                    self.string_addrs.insert(string_handle, guest_str_addr);
-                    cpu.set_reg(Reg::R0, guest_str_addr.as_u32());
+                    let needed = (utf16_len as u32 * 2 + 7) & !3;
+                    if self.string_heap_cur.add(needed) > self.string_heap_limit {
+                        cpu.set_reg(Reg::R0, 0);
+                    } else {
+                        let guest_str_addr = self.string_heap_cur;
+                        for (i, c) in text.encode_utf16().enumerate() {
+                            mem.write_u16(guest_str_addr.add((i * 2) as u32), c)?;
+                        }
+                        mem.write_u16(guest_str_addr.add((utf16_len * 2) as u32), 0)?;
+                        self.string_heap_cur = guest_str_addr.add(needed);
+                        self.string_addrs.insert(string_handle, guest_str_addr);
+                        cpu.set_reg(Reg::R0, guest_str_addr.as_u32());
+                    }
                 } else {
                     cpu.set_reg(Reg::R0, 0);
                 }
@@ -772,20 +1026,30 @@ impl JniBridge {
                 let handle = cpu.reg(Reg::R1);
                 let is_copy_ptr = GuestAddr::new(cpu.reg(Reg::R2));
 
-                if let Some(text) = self.strings.get(&handle).cloned() {
-                    let guest_str_addr = self.string_heap_cur;
-                    let bytes = text.as_bytes();
-                    mem.write_bytes(guest_str_addr, bytes)?;
-                    mem.write_u8(guest_str_addr.add(bytes.len() as u32), 0)?; // NUL
-
-                    self.string_heap_cur = guest_str_addr.add((bytes.len() as u32 + 7) & !3);
-                    self.string_addrs.insert(handle, guest_str_addr);
-
+                if let Some(&cached) = self.string_addrs.get(&handle) {
                     if is_copy_ptr.as_u32() != 0 {
-                        mem.write_u8(is_copy_ptr, JNI_TRUE)?;
+                        mem.write_u8(is_copy_ptr, JNI_FALSE)?;
                     }
+                    cpu.set_reg(Reg::R0, cached.as_u32());
+                } else if let Some(text) = self.strings.get(&handle).cloned() {
+                    let bytes = text.as_bytes();
+                    let needed = (bytes.len() as u32 + 7) & !3;
+                    if self.string_heap_cur.add(needed) > self.string_heap_limit {
+                        cpu.set_reg(Reg::R0, 0);
+                    } else {
+                        let guest_str_addr = self.string_heap_cur;
+                        mem.write_bytes(guest_str_addr, bytes)?;
+                        mem.write_u8(guest_str_addr.add(bytes.len() as u32), 0)?; // NUL
 
-                    cpu.set_reg(Reg::R0, guest_str_addr.as_u32());
+                        self.string_heap_cur = guest_str_addr.add(needed);
+                        self.string_addrs.insert(handle, guest_str_addr);
+
+                        if is_copy_ptr.as_u32() != 0 {
+                            mem.write_u8(is_copy_ptr, JNI_TRUE)?;
+                        }
+
+                        cpu.set_reg(Reg::R0, guest_str_addr.as_u32());
+                    }
                 } else {
                     cpu.set_reg(Reg::R0, 0);
                 }
@@ -797,19 +1061,26 @@ impl JniBridge {
             // ── Arrays ─────────────────────────────────────────────────────────
             jni_idx::GET_ARRAY_LENGTH => {
                 let handle = cpu.reg(Reg::R1);
-                let len = self.arrays.get(&handle).map(|&(_, l, _)| l as u32).unwrap_or(0);
+                let len = self.arrays.get(&handle).map(|&(_, l, _)| l as u32)
+                    .or_else(|| self.bitmap_pixels.get(&handle).map(|v| v.len() as u32))
+                    .unwrap_or(0);
                 cpu.set_reg(Reg::R0, len);
             }
             jni_idx::NEW_BYTE_ARRAY => {
                 let len = cpu.reg(Reg::R1) as usize;
-                let handle = self.next_handle;
-                self.next_handle += 1;
-                let arr_addr = self.string_heap_cur;
-                let zeros = vec![0u8; len];
-                mem.write_bytes(arr_addr, &zeros)?;
-                self.string_heap_cur = arr_addr.add((len as u32 + 7) & !3);
-                self.arrays.insert(handle, (arr_addr, len, 1));
-                cpu.set_reg(Reg::R0, handle);
+                let needed = (len as u32 + 7) & !3;
+                if self.string_heap_cur.add(needed) > self.string_heap_limit {
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let handle = self.next_handle;
+                    self.next_handle += 1;
+                    let arr_addr = self.string_heap_cur;
+                    let zeros = vec![0u8; len];
+                    mem.write_bytes(arr_addr, &zeros)?;
+                    self.string_heap_cur = arr_addr.add(needed);
+                    self.arrays.insert(handle, (arr_addr, len, 1));
+                    cpu.set_reg(Reg::R0, handle);
+                }
             }
             jni_idx::GET_BYTE_ARRAY_ELEMENTS => {
                 let handle = cpu.reg(Reg::R1);
@@ -821,14 +1092,20 @@ impl JniBridge {
             }
             jni_idx::NEW_INT_ARRAY => {
                 let len = cpu.reg(Reg::R1) as usize;
-                let handle = self.next_handle;
-                self.next_handle += 1;
-                let arr_addr = self.string_heap_cur;
-                let zeros = vec![0u8; len * 4];
-                mem.write_bytes(arr_addr, &zeros)?;
-                self.string_heap_cur = arr_addr.add(((len * 4) as u32 + 7) & !3);
-                self.arrays.insert(handle, (arr_addr, len, 4));
-                cpu.set_reg(Reg::R0, handle);
+                let byte_len = len.saturating_mul(4);
+                let needed = (byte_len as u32 + 7) & !3;
+                if self.string_heap_cur.add(needed) > self.string_heap_limit {
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let handle = self.next_handle;
+                    self.next_handle += 1;
+                    let arr_addr = self.string_heap_cur;
+                    let zeros = vec![0u8; byte_len];
+                    mem.write_bytes(arr_addr, &zeros)?;
+                    self.string_heap_cur = arr_addr.add(needed);
+                    self.arrays.insert(handle, (arr_addr, len, 4));
+                    cpu.set_reg(Reg::R0, handle);
+                }
             }
             jni_idx::GET_INT_ARRAY_ELEMENTS => {
                 let handle = cpu.reg(Reg::R1);
@@ -840,14 +1117,20 @@ impl JniBridge {
             }
             jni_idx::NEW_FLOAT_ARRAY => {
                 let len = cpu.reg(Reg::R1) as usize;
-                let handle = self.next_handle;
-                self.next_handle += 1;
-                let arr_addr = self.string_heap_cur;
-                let zeros = vec![0u8; len * 4];
-                mem.write_bytes(arr_addr, &zeros)?;
-                self.string_heap_cur = arr_addr.add(((len * 4) as u32 + 7) & !3);
-                self.arrays.insert(handle, (arr_addr, len, 4));
-                cpu.set_reg(Reg::R0, handle);
+                let byte_len = len.saturating_mul(4);
+                let needed = (byte_len as u32 + 7) & !3;
+                if self.string_heap_cur.add(needed) > self.string_heap_limit {
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let handle = self.next_handle;
+                    self.next_handle += 1;
+                    let arr_addr = self.string_heap_cur;
+                    let zeros = vec![0u8; byte_len];
+                    mem.write_bytes(arr_addr, &zeros)?;
+                    self.string_heap_cur = arr_addr.add(needed);
+                    self.arrays.insert(handle, (arr_addr, len, 4));
+                    cpu.set_reg(Reg::R0, handle);
+                }
             }
             jni_idx::GET_FLOAT_ARRAY_ELEMENTS => {
                 let handle = cpu.reg(Reg::R1);
@@ -864,7 +1147,11 @@ impl JniBridge {
                 let sp = GuestAddr::new(cpu.sp());
                 let buf_ptr = GuestAddr::new(mem.read_u32(sp)?);
 
-                if let Some(&(arr_addr, arr_len, _)) = self.arrays.get(&handle) {
+                if let Some(bytes) = self.bitmap_pixels.get(&handle) {
+                    if let Some(region) = bytes.get(start..start.saturating_add(len)) {
+                        mem.write_bytes(buf_ptr, region)?;
+                    }
+                } else if let Some(&(arr_addr, arr_len, _)) = self.arrays.get(&handle) {
                     if start + len <= arr_len {
                         let mut temp = vec![0u8; len];
                         mem.read_bytes(arr_addr.add(start as u32), &mut temp)?;
@@ -1026,6 +1313,11 @@ impl JniBridge {
         self.classes
             .iter()
             .find_map(|(name, &h)| if h == class_handle { Some(name.as_str()) } else { None })
+    }
+
+    /// Drains pending `android.media.AudioTrack` side effects for the guest thread loop.
+    pub fn take_audio_track_events(&mut self) -> Vec<AudioTrackEvent> {
+        std::mem::take(&mut self.audio_track_events)
     }
 
     /// Drains newly registered native methods awaiting host ART `RegisterNatives` / FFI thunk creation.

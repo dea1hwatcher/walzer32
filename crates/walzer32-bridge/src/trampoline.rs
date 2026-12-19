@@ -203,10 +203,16 @@ pub fn invoke_guest_all<M: Memory>(
                         &mut hw_buffer,
                         &mut vulkan,
                     )?;
+                    if let Some(crate::bionic::BlockingBionicOp::ExitThread { retval }) =
+                        bionic.take_blocking_op()
+                    {
+                        engine.cpu.set_reg(Reg::R0, retval);
+                        break;
+                    }
                 }
             }
             EngineStepResult::Halted { exit_code } => {
-                engine.cpu.set_reg(Reg::R0, exit_code as u32);
+                engine.cpu.set_reg(Reg::R0, exit_code);
                 break;
             }
             EngineStepResult::Continue | EngineStepResult::Breakpoint { .. } => {}
@@ -512,6 +518,52 @@ pub fn handle_mt_syscall_and_spawns<M: Memory + Clone + Send + Sync + 'static>(
     Ok(None)
 }
 
+/// Applies `android.media.AudioTrack` side effects produced by the JNI bridge:
+/// forwards PCM to the host output stream and emulates a blocking `write` by
+/// keeping roughly one track buffer (~40 ms) queued, so the mixer thread runs
+/// at real-time pace instead of spinning.
+fn apply_audio_track_events(runtime: &SharedGuestRuntime, events: &[crate::jni::AudioTrackEvent]) {
+    use crate::audio::{AudioFormat, SL_PLAYSTATE_PAUSED, SL_PLAYSTATE_PLAYING, SL_PLAYSTATE_STOPPED};
+    use crate::jni::AudioTrackEvent;
+
+    /// Queued audio (at 48 kHz stereo) kept in the ring buffer after a write.
+    const TARGET_LATENCY_MS: f32 = 40.0;
+
+    let Some(audio_arc) = &runtime.audio else { return };
+    let mut sleep_ms: f32 = 0.0;
+    {
+        let mut audio = audio_arc.lock().unwrap();
+        for event in events {
+            match event {
+                AudioTrackEvent::Play => {
+                    audio.set_play_state(SL_PLAYSTATE_PLAYING);
+                }
+                AudioTrackEvent::Pause => {
+                    audio.set_play_state(SL_PLAYSTATE_PAUSED);
+                }
+                AudioTrackEvent::Stop => {
+                    audio.set_play_state(SL_PLAYSTATE_STOPPED);
+                }
+                AudioTrackEvent::Write { config, data } => {
+                    let format = AudioFormat {
+                        channels: config.channels,
+                        sample_rate_hz: config.sample_rate,
+                        bits_per_sample: config.bytes_per_sample * 8,
+                    };
+                    audio.feed_track_pcm(format, data);
+                    let excess = audio.current_latency_ms() - TARGET_LATENCY_MS;
+                    if excess > sleep_ms {
+                        sleep_ms = excess;
+                    }
+                }
+            }
+        }
+    }
+    if sleep_ms > 0.0 {
+        std::thread::sleep(std::time::Duration::from_secs_f32(sleep_ms / 1000.0));
+    }
+}
+
 fn dispatch_svc_mt<M: Memory>(
     imm: u32,
     caller_tid: u32,
@@ -522,6 +574,7 @@ fn dispatch_svc_mt<M: Memory>(
         let mut bionic = runtime.bionic.lock().unwrap();
         bionic.current_thread_id = caller_tid;
         let _ = bionic.handle_svc(imm, &mut engine.cpu, &mut engine.mem)?;
+        engine.sync_signal_state(&bionic.signal_state);
         let spawns = bionic.drain_pending_spawns();
         let blocking = bionic.take_blocking_op();
         return Ok((blocking, spawns));
@@ -531,8 +584,14 @@ fn dispatch_svc_mt<M: Memory>(
     // subsystems never contend with each other or with blocking waits.
     match imm & 0xFFFF_0000 {
         JNI_SVC_MAGIC => {
-            let mut jni = runtime.jni.lock().unwrap();
-            let _ = jni.handle_svc(imm, &mut engine.cpu, &mut engine.mem)?;
+            let events = {
+                let mut jni = runtime.jni.lock().unwrap();
+                let _ = jni.handle_svc(imm, &mut engine.cpu, &mut engine.mem)?;
+                jni.take_audio_track_events()
+            };
+            if !events.is_empty() {
+                apply_audio_track_events(runtime, &events);
+            }
         }
         GLES_SVC_MAGIC => {
             if let Some(g) = &runtime.gles {
@@ -578,10 +637,45 @@ pub fn spawn_worker_engine<M: Memory + Clone + Send + Sync + 'static>(
     coordinator.register(tid);
     let rt_handle = runtime.clone();
     let handle = std::thread::spawn(move || {
+        #[cfg(target_os = "android")]
+        let host_tid = unsafe { libc::syscall(libc::SYS_gettid) as u64 };
+        #[cfg(not(target_os = "android"))]
+        let host_tid = 0u64;
+        coordinator.begin_blocking(tid, host_tid);
         let retval = run_guest_mt_loop(&mut child_engine, &rt_handle, tid).unwrap_or(0);
         coordinator.mark_finished(tid, retval);
     });
     runtime.record_worker_handle(tid, handle);
+}
+
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn __android_log_print(
+        prio: std::os::raw::c_int,
+        tag: *const std::os::raw::c_char,
+        fmt: *const std::os::raw::c_char,
+        ...
+    ) -> std::os::raw::c_int;
+}
+
+fn log_mt_heartbeat(tid: u32, iters: u64, pc: u32, lr: u32, sp: u32, r0: u32, r1: u32, last_svc: u32) {
+    let msg = format!(
+        "Walzer32MT tid={} iters={} pc=0x{:08x} lr=0x{:08x} sp=0x{:08x} r0=0x{:08x} r1=0x{:08x} last_svc=0x{:08x}",
+        tid, iters, pc, lr, sp, r0, r1, last_svc
+    );
+    #[cfg(target_os = "android")]
+    unsafe {
+        if let Ok(c_msg) = std::ffi::CString::new(msg) {
+            __android_log_print(
+                4,
+                b"Walzer32MT\0".as_ptr() as *const std::os::raw::c_char,
+                b"%s\0".as_ptr() as *const std::os::raw::c_char,
+                c_msg.as_ptr(),
+            );
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = msg;
 }
 
 /// Core multi-threaded execution loop shared by main and spawned guest threads.
@@ -590,6 +684,12 @@ pub fn run_guest_mt_loop<M: Memory + Clone + Send + Sync + 'static>(
     runtime: &SharedGuestRuntime,
     tid: u32,
 ) -> Result<u32, EngineError> {
+    #[cfg(test)]
+    let mut steps: u64 = 0;
+    let mut mt_iters: u64 = 0;
+    let mut last_hb = std::time::Instant::now();
+    let mut last_svc: u32 = 0;
+
     loop {
         if runtime.is_terminating.load(std::sync::atomic::Ordering::Relaxed) {
             break;
@@ -601,6 +701,9 @@ pub fn run_guest_mt_loop<M: Memory + Clone + Send + Sync + 'static>(
 
         match engine.step()? {
             EngineStepResult::Syscall(_) => {
+                if let Some(imm) = engine.last_svc_imm() {
+                    last_svc = imm;
+                }
                 if let Some(retval) = handle_mt_syscall_and_spawns(engine, runtime, tid)? {
                     return Ok(retval);
                 }
@@ -610,6 +713,21 @@ pub fn run_guest_mt_loop<M: Memory + Clone + Send + Sync + 'static>(
                 break;
             }
             EngineStepResult::Continue | EngineStepResult::Breakpoint { .. } => {}
+        }
+
+        mt_iters += 1;
+        if mt_iters & 0xFFFF == 0 && last_hb.elapsed().as_secs() >= 2 {
+            log_mt_heartbeat(
+                tid,
+                mt_iters,
+                engine.cpu.pc().as_u32(),
+                engine.cpu.lr(),
+                engine.cpu.sp(),
+                engine.cpu.reg(Reg::R0),
+                engine.cpu.reg(Reg::R1),
+                last_svc,
+            );
+            last_hb = std::time::Instant::now();
         }
 
         #[cfg(test)]

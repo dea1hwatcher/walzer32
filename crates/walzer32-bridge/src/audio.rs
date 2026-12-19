@@ -204,6 +204,7 @@ pub struct AudioBridge {
     pub target_latency_ms: f32,
     pub stub_base: GuestAddr,
     pub symbol_table: HashMap<String, GuestAddr>,
+    pub callbacks_running: Arc<std::sync::atomic::AtomicU32>,
     #[cfg(target_os = "android")]
     host_stream: Option<HostAudioStream>,
 }
@@ -229,6 +230,7 @@ impl AudioBridge {
             target_latency_ms: 10.0,
             stub_base,
             symbol_table: HashMap::new(),
+            callbacks_running: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             #[cfg(target_os = "android")]
             host_stream: None,
         };
@@ -372,6 +374,24 @@ impl AudioBridge {
         self.callback_fn.as_u32() != 0
     }
 
+    /// Marks an OpenSL ES BufferQueue callback as active on the executing platform thread.
+    #[inline]
+    pub fn begin_callback(&self) {
+        self.callbacks_running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Marks an OpenSL ES BufferQueue callback as completed.
+    #[inline]
+    pub fn end_callback(&self) {
+        self.callbacks_running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Number of active OpenSL ES callbacks currently in-flight on audio threads.
+    #[inline]
+    pub fn callbacks_in_flight(&self) -> u32 {
+        self.callbacks_running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Updates audio input format
     pub fn set_format(&mut self, format: AudioFormat) {
         self.format = format;
@@ -400,20 +420,10 @@ impl AudioBridge {
         }
     }
 
-    /// Intercepts `(*bqItf)->Enqueue(bqItf, pBuffer, size)` from 32-bit guest
-    pub fn enqueue_buffer(
-        &mut self,
-        mem: &impl Memory,
-        buffer_addr: GuestAddr,
-        size_bytes: usize,
-    ) -> Result<u32, MemoryError> {
-        if size_bytes == 0 || buffer_addr.as_u32() == 0 {
-            return Ok(SL_RESULT_PARAMETER_INVALID);
-        }
-
-        let mut data = vec![0u8; size_bytes];
-        mem.read_bytes(buffer_addr, &mut data)?;
-
+    /// Decodes raw PCM bytes for the current stream format, converts to 48 kHz stereo
+    /// and pushes the result into the host playback ring buffer.
+    fn push_pcm_bytes(&mut self, data: &[u8]) -> usize {
+        let size_bytes = data.len();
         // Decode PCM samples according to configured stream format
         let pcm_samples = if self.aaudio_format == AAUDIO_FORMAT_PCM_FLOAT
             && self.format.bits_per_sample == 32
@@ -474,7 +484,23 @@ impl AudioBridge {
         }
 
         // Push into lock-free SPSC ring buffer for host hardware playback
-        self.ring_buffer.push_slice(&resampled);
+        self.ring_buffer.push_slice(&resampled)
+    }
+
+    /// Intercepts `(*bqItf)->Enqueue(bqItf, pBuffer, size)` from 32-bit guest
+    pub fn enqueue_buffer(
+        &mut self,
+        mem: &impl Memory,
+        buffer_addr: GuestAddr,
+        size_bytes: usize,
+    ) -> Result<u32, MemoryError> {
+        if size_bytes == 0 || buffer_addr.as_u32() == 0 {
+            return Ok(SL_RESULT_PARAMETER_INVALID);
+        }
+
+        let mut data = vec![0u8; size_bytes];
+        mem.read_bytes(buffer_addr, &mut data)?;
+        self.push_pcm_bytes(&data);
 
         if self.buffer_queue.len() >= 64 {
             self.buffer_queue.pop_front();
@@ -487,6 +513,18 @@ impl AudioBridge {
 
         self.total_buffers_enqueued += 1;
         Ok(SL_RESULT_SUCCESS)
+    }
+
+    /// Feeds PCM from the Java `AudioTrack` JNI backend (OpenAL) into the host
+    /// output ring buffer. Applies `format` when the track configuration changes.
+    pub fn feed_track_pcm(&mut self, format: AudioFormat, data: &[u8]) -> usize {
+        if data.is_empty() {
+            return 0;
+        }
+        if self.format != format {
+            self.set_format(format);
+        }
+        self.push_pcm_bytes(data)
     }
 
     /// Directly enqueues 16-bit PCM samples, performing resampling and volume scaling
