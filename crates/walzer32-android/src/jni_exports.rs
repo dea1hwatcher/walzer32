@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+#[cfg(target_os = "android")]
+mod background_music;
 #[cfg(all(target_os = "android", feature = "systemless"))]
 mod text_bitmap;
 use walzer32_bridge::{KeyEvent, TouchEvent};
@@ -320,6 +322,8 @@ pub unsafe extern "C" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> 
         }
         #[cfg(all(target_os = "android", feature = "systemless"))]
         text_bitmap::install(session);
+        #[cfg(target_os = "android")]
+        background_music::install(session);
         #[cfg(not(all(target_os = "android", feature = "systemless")))]
         if let Err(e) = loaded {
             log_e!("Walzer32: guest load failed: {e}");
