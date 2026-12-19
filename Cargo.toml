@@ -36,3 +36,9 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# The systemless runtime is shared by the library aliases in the mount.
+# Prefer execution speed here while keeping the APK build size-optimized.
+[profile.module-android]
+inherits = "release-android"
+opt-level = 3

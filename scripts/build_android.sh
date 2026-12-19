@@ -29,9 +29,20 @@ cargo build -p walzer32-android --profile "${PROFILE}" --target "${TARGET}"
 
 # 3. Copy libwalzer32.so into jniLibs
 echo -e "\n[3/4] Copying libwalzer32.so into Android container jniLibs..."
-BUILT_SO="${ROOT_DIR}/target/${TARGET}/${PROFILE}/libwalzer32.so"
-if [[ ! -f "${BUILT_SO}" ]]; then
-    BUILT_SO="${ROOT_DIR}/target/${TARGET}/release/libwalzer32.so"
+BUILT_SO=""
+for cand in \
+    "${ROOT_DIR}/target/${TARGET}/${PROFILE}/libwalzer32_android.so" \
+    "${ROOT_DIR}/target/${TARGET}/${PROFILE}/libwalzer32.so" \
+    "${ROOT_DIR}/target/${TARGET}/release/libwalzer32_android.so" \
+    "${ROOT_DIR}/target/${TARGET}/release/libwalzer32.so"; do
+    if [[ -f "${cand}" ]]; then
+        BUILT_SO="${cand}"
+        break
+    fi
+done
+if [[ -z "${BUILT_SO}" ]]; then
+    echo "Error: could not find compiled libwalzer32_android.so or libwalzer32.so" >&2
+    exit 1
 fi
 
 mkdir -p "${JNI_LIBS_DIR}"

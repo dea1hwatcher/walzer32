@@ -37,9 +37,11 @@ if (-not ($installedTargets -match $Target)) {
 Write-Host "`n[2/4] Compiling walzer32-android cdylib ($Target)..." -ForegroundColor Yellow
 Push-Location $RootDir
 try {
-    $cargoCmd = "cargo build -p walzer32-android --profile $Profile --target $Target"
-    Write-Host "Running: $cargoCmd" -ForegroundColor Gray
-    Invoke-Expression $cargoCmd
+    Write-Host "Running: cargo build -p walzer32-android --profile $Profile --target $Target" -ForegroundColor Gray
+    & cargo build -p walzer32-android --profile $Profile --target $Target
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build failed with exit code $LASTEXITCODE"
+    }
 } finally {
     Pop-Location
 }
@@ -79,11 +81,17 @@ if (-not $SkipApk) {
     Push-Location $AndroidDir
     try {
         if (Test-Path ".\gradlew.bat") {
-            .\gradlew.bat assembleDebug
+            & .\gradlew.bat assembleDebug
+            if ($LASTEXITCODE -ne 0) {
+                throw "gradlew assembleDebug failed with exit code $LASTEXITCODE"
+            }
             Write-Host "`n[SUCCESS] Walzer32Loader APK successfully built!" -ForegroundColor Green
             Write-Host "APK Location: android\app\build\outputs\apk\debug\app-debug.apk" -ForegroundColor Green
         } elseif (Get-Command "gradle" -ErrorAction SilentlyContinue) {
-            gradle assembleDebug
+            & gradle assembleDebug
+            if ($LASTEXITCODE -ne 0) {
+                throw "gradle assembleDebug failed with exit code $LASTEXITCODE"
+            }
             Write-Host "`n[SUCCESS] Walzer32Loader APK successfully built!" -ForegroundColor Green
         } else {
             Write-Host "Gradle wrapper not initialized yet. Run 'gradle wrapper' in android/ or open project in Android Studio." -ForegroundColor DarkYellow

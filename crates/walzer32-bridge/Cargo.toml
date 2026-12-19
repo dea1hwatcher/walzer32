@@ -13,6 +13,7 @@ walzer32-interp = { path = "../walzer32-interp" }
 walzer32-emitter-a64 = { path = "../walzer32-emitter-a64" }
 walzer32-apk = { path = "../walzer32-apk" }
 byteorder.workspace = true
+miniz_oxide = "0.9.1"
 thiserror.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]

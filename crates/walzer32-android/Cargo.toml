@@ -7,6 +7,9 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+systemless = []
+
 [dependencies]
 walzer32-core = { path = "../walzer32-core" }
 walzer32-decoder = { path = "../walzer32-decoder" }
