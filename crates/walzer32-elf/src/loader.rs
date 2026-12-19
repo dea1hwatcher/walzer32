@@ -16,6 +16,83 @@ pub enum LoaderError {
     Relocation(String),
 }
 
+/// Result returned by `ElfLoader::load_with_report`, preserving diagnostics for unresolved strong imports.
+#[derive(Debug, Clone)]
+pub struct LoadReport {
+    pub lib: LoadedLibrary,
+    pub unresolved_symbols: Vec<String>,
+}
+
+fn estimate_symtab_count(
+    data: &[u8],
+    parser: &ElfParser,
+    hash_vaddr: Option<u32>,
+    gnu_hash_vaddr: Option<u32>,
+    sym_file_off: usize,
+    strtab_offset: usize,
+    syment: usize,
+) -> usize {
+    if syment == 0 {
+        return 0;
+    }
+    if let Some(h_va) = hash_vaddr
+        && let Some(h_off) = parser.vaddr_to_offset(h_va)
+        && h_off + 8 <= data.len()
+    {
+        let nchain = LittleEndian::read_u32(&data[h_off + 4..h_off + 8]) as usize;
+        if nchain > 0 {
+            return nchain;
+        }
+    }
+    if let Some(g_va) = gnu_hash_vaddr
+        && let Some(g_off) = parser.vaddr_to_offset(g_va)
+        && g_off + 16 <= data.len()
+    {
+        let nbuckets = LittleEndian::read_u32(&data[g_off..g_off + 4]) as usize;
+        let symoffset = LittleEndian::read_u32(&data[g_off + 4..g_off + 8]) as usize;
+        let bloom_size = LittleEndian::read_u32(&data[g_off + 8..g_off + 12]) as usize;
+        let buckets_off = g_off + 16 + bloom_size.saturating_mul(4);
+        let chains_off = buckets_off + nbuckets.saturating_mul(4);
+        if chains_off <= data.len() {
+            let mut max_sym = 0usize;
+            for b in 0..nbuckets {
+                let b_val = LittleEndian::read_u32(&data[buckets_off + b * 4..buckets_off + b * 4 + 4]) as usize;
+                if b_val > max_sym {
+                    max_sym = b_val;
+                }
+            }
+            if max_sym >= symoffset {
+                let mut idx = max_sym;
+                loop {
+                    let c_off = chains_off + (idx - symoffset).saturating_mul(4);
+                    if c_off + 4 > data.len() {
+                        break;
+                    }
+                    let word = LittleEndian::read_u32(&data[c_off..c_off + 4]);
+                    idx += 1;
+                    if (word & 1) != 0 {
+                        break;
+                    }
+                }
+                return idx;
+            } else if symoffset > 0 {
+                return symoffset;
+            }
+        }
+    }
+    if strtab_offset > sym_file_off {
+        return (strtab_offset - sym_file_off) / syment;
+    }
+    for ph in parser.load_segments() {
+        let seg_start = ph.p_offset as usize;
+        let seg_end = seg_start.saturating_add(ph.p_filesz as usize);
+        if sym_file_off >= seg_start && sym_file_off < seg_end {
+            return (seg_end.min(data.len()) - sym_file_off) / syment;
+        }
+    }
+    data.len().saturating_sub(sym_file_off) / syment
+}
+
 /// Interface for resolving external symbol references (from other libraries or Bionic)
 pub trait SymbolResolver {
     fn resolve(&self, name: &str) -> Option<GuestAddr>;
@@ -358,14 +435,14 @@ impl SymbolResolver for DsoRegistry {
 pub struct ElfLoader;
 
 impl ElfLoader {
-    /// Loads a 32-bit ARM ELF shared object into memory at the specified load_base,
-    /// performs memory mapping, processes dynamic tags, and resolves relocations.
-    pub fn load(
+    /// Loads a 32-bit ARM ELF into memory at `load_base`, returning the loaded library
+    /// and any unresolved strong import symbol names for diagnostics.
+    pub fn load_with_report(
         data: &[u8],
         load_base: GuestAddr,
         mem: &mut impl Memory,
         resolver: &impl SymbolResolver,
-    ) -> Result<LoadedLibrary, LoaderError> {
+    ) -> Result<LoadReport, LoaderError> {
         let parser = ElfParser::parse(data)?;
 
         // 1. Calculate virtual memory bounds across all PT_LOAD segments
@@ -376,7 +453,7 @@ impl ElfLoader {
             if ph.p_vaddr < min_vaddr {
                 min_vaddr = ph.p_vaddr;
             }
-            let end = ph.p_vaddr + ph.p_memsz;
+            let end = ph.p_vaddr.saturating_add(ph.p_memsz);
             if end > max_vaddr {
                 max_vaddr = end;
             }
@@ -386,11 +463,14 @@ impl ElfLoader {
             return Err(LoaderError::Relocation("No PT_LOAD segments found".into()));
         }
 
-        let total_size = (max_vaddr - min_vaddr) as usize;
+        let min_vaddr_page = min_vaddr & !0xFFF;
+        let load_bias = load_base.as_u32().wrapping_sub(min_vaddr_page);
+        let bias_addr = |va: u32| GuestAddr::new(load_bias.wrapping_add(va));
+        let total_size = (max_vaddr - min_vaddr_page) as usize;
 
         // 2. Load PT_LOAD segments into guest memory (committing pages first for ArenaMemory)
         for ph in parser.load_segments() {
-            let seg_target = load_base.add(ph.p_vaddr);
+            let seg_target = bias_addr(ph.p_vaddr);
             if ph.p_memsz > 0 {
                 mem.commit_range(seg_target, ph.p_memsz as usize)?;
             }
@@ -413,7 +493,7 @@ impl ElfLoader {
         for ph in &parser.program_headers {
             if ph.p_type == PT_TLS {
                 tls_template = Some(TlsTemplateInfo {
-                    template_addr: load_base.add(ph.p_vaddr),
+                    template_addr: bias_addr(ph.p_vaddr),
                     filesz: ph.p_filesz,
                     memsz: ph.p_memsz,
                     align: ph.p_align.max(4),
@@ -428,12 +508,19 @@ impl ElfLoader {
         let mut exidx_count = 0usize;
         for ph in &parser.program_headers {
             if ph.p_type == PT_ARM_EXIDX {
-                exidx_addr = Some(load_base.add(ph.p_vaddr));
+                exidx_addr = Some(bias_addr(ph.p_vaddr));
                 exidx_count = (ph.p_memsz / 8) as usize;
                 break;
             }
         }
-        let phdr_addr = load_base.add(parser.header.e_phoff);
+        let phdr_addr = parser
+            .load_segments()
+            .find(|ph| {
+                parser.header.e_phoff >= ph.p_offset
+                    && parser.header.e_phoff < ph.p_offset.saturating_add(ph.p_filesz)
+            })
+            .map(|ph| bias_addr(ph.p_vaddr + (parser.header.e_phoff - ph.p_offset)))
+            .unwrap_or_else(|| load_base.add(parser.header.e_phoff));
         let phnum = parser.header.e_phnum;
 
         // 3. Process Dynamic Table
@@ -443,6 +530,8 @@ impl ElfLoader {
         let mut strsz = 0usize;
         let mut symtab_vaddr = None;
         let mut syment = 16usize; // Default Elf32_Sym size is 16 bytes
+        let mut hash_vaddr = None;
+        let mut gnu_hash_vaddr = None;
         let mut rel_vaddr = None;
         let mut relsz = 0usize;
         let mut relent = 8usize; // Default Elf32_Rel size is 8 bytes
@@ -467,6 +556,8 @@ impl ElfLoader {
                 DT_STRSZ => strsz = entry.d_val as usize,
                 DT_SYMTAB => symtab_vaddr = Some(entry.d_val),
                 DT_SYMENT => syment = entry.d_val as usize,
+                DT_HASH => hash_vaddr = Some(entry.d_val),
+                DT_GNU_HASH => gnu_hash_vaddr = Some(entry.d_val),
                 DT_REL => rel_vaddr = Some(entry.d_val),
                 DT_RELSZ => relsz = entry.d_val as usize,
                 DT_RELENT => relent = entry.d_val as usize,
@@ -593,12 +684,15 @@ impl ElfLoader {
         if let Some(sym_va) = symtab_vaddr
             && let Some(sym_file_off) = parser.vaddr_to_offset(sym_va)
         {
-            // If STRSZ is known, the symbol table typically ends where STRTAB begins or has reasonable count
-            let max_symbols = if strtab_offset > sym_file_off {
-                (strtab_offset - sym_file_off) / syment
-            } else {
-                1024 // Fallback reasonable upper bound
-            };
+            let max_symbols = estimate_symtab_count(
+                data,
+                &parser,
+                hash_vaddr,
+                gnu_hash_vaddr,
+                sym_file_off,
+                strtab_offset,
+                syment,
+            );
 
             for i in 0..max_symbols {
                 let off = sym_file_off + i * syment;
@@ -613,8 +707,8 @@ impl ElfLoader {
                 let _st_other = data[off + 13];
                 let st_shndx = LittleEndian::read_u16(&data[off + 14..off + 16]);
 
-                if st_name == 0 && st_value == 0 && i > 0 {
-                    // End of symbol table reached
+                if st_name == 0 && st_value == 0 && st_shndx == SHN_UNDEF && i > 0 {
+                    // End of zero-padded symbol table reached
                     break;
                 }
 
@@ -623,7 +717,7 @@ impl ElfLoader {
                     && let Some(name) = get_string(st_name as usize)
                     && !name.is_empty()
                 {
-                    let sym_addr = load_base.add(st_value);
+                    let sym_addr = bias_addr(st_value);
                     let binding = SymbolBinding::from_st_info(st_info);
 
                     let (version, is_default_version) = if let Some(vs_off) = versym_offset {
@@ -710,24 +804,25 @@ impl ElfLoader {
             rel_tables.push((va, sz));
         }
 
+        let mut unresolved_symbols = Vec::new();
         for (table_va, table_sz) in rel_tables {
             let count = table_sz / relent;
             for i in 0..count {
-                let rel_entry_addr = load_base.add(table_va + (i * relent) as u32);
+                let rel_entry_addr = bias_addr(table_va + (i * relent) as u32);
                 let r_offset = mem.read_u32(rel_entry_addr)?;
                 let r_info = mem.read_u32(rel_entry_addr.add(4))?;
 
                 let rel = Elf32Rel { r_offset, r_info };
-                let target_addr = load_base.add(rel.r_offset);
+                let target_addr = bias_addr(rel.r_offset);
                 let r_type = rel.r_type();
                 let sym_idx = rel.r_sym();
 
                 match r_type {
                     R_ARM_NONE => {}
                     R_ARM_RELATIVE => {
-                        // B + A (Base + addend in place)
+                        // B + A (Load bias + addend in place)
                         let addend = mem.read_u32(target_addr)?;
-                        let final_val = load_base.as_u32().wrapping_add(addend);
+                        let final_val = load_bias.wrapping_add(addend);
                         mem.write_u32(target_addr, final_val)?;
                     }
                     R_ARM_GLOB_DAT | R_ARM_JUMP_SLOT => {
@@ -743,6 +838,12 @@ impl ElfLoader {
                             } else if get_symbol_binding_by_idx(sym_idx) == SymbolBinding::Weak {
                                 // Unresolved weak symbol safely defaults to NULL
                                 mem.write_u32(target_addr, 0)?;
+                            } else {
+                                // Zero un-relocated GOT/PLT slot so invalid PLT[0] offsets cannot jump blindly
+                                mem.write_u32(target_addr, 0)?;
+                                if !unresolved_symbols.contains(&sym_name) {
+                                    unresolved_symbols.push(sym_name);
+                                }
                             }
                         }
                     }
@@ -760,6 +861,8 @@ impl ElfLoader {
                                 mem.write_u32(target_addr, final_val)?;
                             } else if get_symbol_binding_by_idx(sym_idx) == SymbolBinding::Weak {
                                 mem.write_u32(target_addr, 0)?;
+                            } else if !unresolved_symbols.contains(&sym_name) {
+                                unresolved_symbols.push(sym_name);
                             }
                         }
                     }
@@ -786,13 +889,13 @@ impl ElfLoader {
         }
 
         // 6. Collect Init and Fini functions
-        let init_func = init_vaddr.map(|va| load_base.add(va));
+        let init_func = init_vaddr.map(&bias_addr);
 
         let mut init_array = Vec::new();
         if let Some(va) = init_array_vaddr {
             let count = init_arraysz / 4;
             for i in 0..count {
-                let func_ptr_addr = load_base.add(va + (i * 4) as u32);
+                let func_ptr_addr = bias_addr(va + (i * 4) as u32);
                 let func_addr = mem.read_u32(func_ptr_addr)?;
                 if func_addr != 0 && func_addr != u32::MAX {
                     init_array.push(GuestAddr::new(func_addr));
@@ -804,7 +907,7 @@ impl ElfLoader {
         if let Some(va) = fini_array_vaddr {
             let count = fini_arraysz / 4;
             for i in 0..count {
-                let func_ptr_addr = load_base.add(va + (i * 4) as u32);
+                let func_ptr_addr = bias_addr(va + (i * 4) as u32);
                 let func_addr = mem.read_u32(func_ptr_addr)?;
                 if func_addr != 0 && func_addr != u32::MAX {
                     fini_array.push(GuestAddr::new(func_addr));
@@ -812,23 +915,54 @@ impl ElfLoader {
             }
         }
 
-        Ok(LoadedLibrary {
-            load_base,
-            total_size,
-            soname,
-            needed,
-            entry_point: load_base.add(parser.header.e_entry),
-            init_func,
-            init_array,
-            fini_array,
-            symbols,
-            symbol_details,
-            tls_template,
-            exidx_addr,
-            exidx_count,
-            phdr_addr,
-            phnum,
+        Ok(LoadReport {
+            lib: LoadedLibrary {
+                load_base,
+                total_size,
+                soname,
+                needed,
+                entry_point: bias_addr(parser.header.e_entry),
+                init_func,
+                init_array,
+                fini_array,
+                symbols,
+                symbol_details,
+                tls_template,
+                exidx_addr,
+                exidx_count,
+                phdr_addr,
+                phnum,
+            },
+            unresolved_symbols,
         })
+    }
+
+    /// Loads a 32-bit ARM ELF shared object and errors if any non-weak import remains unresolved.
+    pub fn load_strict(
+        data: &[u8],
+        load_base: GuestAddr,
+        mem: &mut impl Memory,
+        resolver: &impl SymbolResolver,
+    ) -> Result<LoadedLibrary, LoaderError> {
+        let report = Self::load_with_report(data, load_base, mem, resolver)?;
+        if !report.unresolved_symbols.is_empty() {
+            return Err(LoaderError::Relocation(format!(
+                "Unresolved strong symbols: {}",
+                report.unresolved_symbols.join(", ")
+            )));
+        }
+        Ok(report.lib)
+    }
+
+    /// Loads a 32-bit ARM ELF shared object into memory at the specified load_base,
+    /// performs memory mapping, processes dynamic tags, and resolves relocations.
+    pub fn load(
+        data: &[u8],
+        load_base: GuestAddr,
+        mem: &mut impl Memory,
+        resolver: &impl SymbolResolver,
+    ) -> Result<LoadedLibrary, LoaderError> {
+        Self::load_with_report(data, load_base, mem, resolver).map(|r| r.lib)
     }
 }
 
@@ -1048,5 +1182,68 @@ mod tests {
         // Unresolved weak symbol MUST be safely zeroed out (NULL pointer)
         let resolved_val = mem.read_u32(GuestAddr::new(0x4000_0104)).unwrap();
         assert_eq!(resolved_val, 0);
+    }
+
+    #[test]
+    fn test_elf_loader_nonzero_min_vaddr_and_dt_hash() {
+        let mut elf = create_test_arm32_elf();
+        // Shift p_vaddr / p_paddr of PT_LOAD from 0x0 to 0x10000 and e_entry to 0x10100
+        LittleEndian::write_u32(&mut elf[24..28], 0x10100);
+        LittleEndian::write_u32(&mut elf[60..64], 0x10000);
+        LittleEndian::write_u32(&mut elf[64..68], 0x10000);
+        // Sym #1 st_value = 0x10080 (relative to linked base 0x10000)
+        LittleEndian::write_u32(&mut elf[350 + 20..350 + 24], 0x10080);
+        // PT_DYNAMIC vaddr = 0x10000 + 200
+        LittleEndian::write_u32(&mut elf[92..96], 0x10000 + 200);
+        LittleEndian::write_u32(&mut elf[96..100], 0x10000 + 200);
+        // DT_STRTAB = 0x10000 + 300, DT_SYMTAB = 0x10000 + 350
+        LittleEndian::write_u32(&mut elf[204..208], 0x10000 + 300);
+        LittleEndian::write_u32(&mut elf[228..232], 0x10000 + 350);
+        // Put DT_HASH at offset 420 with nbucket=1, nchain=2
+        LittleEndian::write_u32(&mut elf[420..424], 1);
+        LittleEndian::write_u32(&mut elf[424..428], 2);
+        LittleEndian::write_u32(&mut elf[232..236], DT_HASH);
+        LittleEndian::write_u32(&mut elf[236..240], 0x10000 + 420);
+        LittleEndian::write_u32(&mut elf[240..244], DT_NULL);
+        LittleEndian::write_u32(&mut elf[244..248], 0);
+
+        let mut mem = FlatMemory::new(GuestAddr::new(0x4000_0000), 0x10_000);
+        let lib = ElfLoader::load(&elf, GuestAddr::new(0x4000_0000), &mut mem, &NullResolver).unwrap();
+        assert_eq!(lib.total_size, 512);
+        assert_eq!(lib.entry_point, GuestAddr::new(0x4000_0100));
+        assert_eq!(lib.find_symbol("JNI_OnLoad").unwrap(), GuestAddr::new(0x4000_0080));
+    }
+
+    #[test]
+    fn test_elf_loader_unresolved_strong_reported_in_report_and_strict() {
+        let mut elf = create_test_arm32_elf();
+        LittleEndian::write_u32(&mut elf[0x104..0x108], 0xDEAD_BEEF);
+
+        let name_off = 300 + 23;
+        let name_str = b"missing_strong_sym\0";
+        elf[name_off..name_off + name_str.len()].copy_from_slice(name_str);
+        LittleEndian::write_u32(&mut elf[212..216], (23 + name_str.len()) as u32);
+
+        LittleEndian::write_u32(&mut elf[350 + 32..350 + 36], 23);
+        elf[350 + 32 + 12] = (STB_GLOBAL << 4) | STT_FUNC;
+        LittleEndian::write_u16(&mut elf[350 + 46..350 + 48], SHN_UNDEF);
+
+        LittleEndian::write_u32(&mut elf[400..404], 0x104);
+        LittleEndian::write_u32(&mut elf[404..408], (2 << 8) | (R_ARM_JUMP_SLOT as u32));
+
+        LittleEndian::write_u32(&mut elf[232..236], DT_REL);
+        LittleEndian::write_u32(&mut elf[236..240], 400);
+        LittleEndian::write_u32(&mut elf[240..244], DT_RELSZ);
+        LittleEndian::write_u32(&mut elf[244..248], 8);
+        LittleEndian::write_u32(&mut elf[248..252], DT_NULL);
+        LittleEndian::write_u32(&mut elf[252..256], 0);
+
+        let mut mem = FlatMemory::new(GuestAddr::new(0x4000_0000), 0x10_000);
+        let report = ElfLoader::load_with_report(&elf, GuestAddr::new(0x4000_0000), &mut mem, &NullResolver).unwrap();
+        assert_eq!(report.unresolved_symbols, vec!["missing_strong_sym".to_string()]);
+        assert_eq!(mem.read_u32(GuestAddr::new(0x4000_0104)).unwrap(), 0);
+
+        let strict = ElfLoader::load_strict(&elf, GuestAddr::new(0x4000_0000), &mut mem, &NullResolver);
+        assert!(strict.is_err());
     }
 }
