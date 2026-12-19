@@ -1,3 +1,7 @@
+#[path = "jni_mock/mod.rs"]
+mod jni_mock;
+
+use jni_mock::MockJniEnv;
 use walzer32_android::session::{get_or_init_session, reset_session, Walzer32Session};
 use walzer32_android::jni_exports::{
     Java_com_walzer32_loader_Walzer32Engine_nativeMountAppDataDir,
@@ -69,37 +73,35 @@ fn test_jni_exports_obb_mount() {
     reset_session();
     drop(get_or_init_session().unwrap());
 
-    let pkg = b"com.walzer32.shooter";
+    let mock_jni = MockJniEnv::new();
+    let env = mock_jni.env_ptr();
+    let pkg = mock_jni.new_string("com.walzer32.shooter");
     let obb_data = b"JNI OBB Test Payload 123456";
+    let obb_arr = mock_jni.new_byte_array(obb_data);
 
     unsafe {
         let res = Java_com_walzer32_loader_Walzer32Engine_nativeMountObb(
+            env,
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            pkg.as_ptr(),
-            pkg.len(),
+            pkg,
             42,
-            obb_data.as_ptr(),
-            obb_data.len(),
+            obb_arr,
         );
         assert_eq!(res, JNI_OK);
 
         let patch_res = Java_com_walzer32_loader_Walzer32Engine_nativeMountPatchObb(
+            env,
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            pkg.as_ptr(),
-            pkg.len(),
+            pkg,
             42,
-            obb_data.as_ptr(),
-            obb_data.len(),
+            obb_arr,
         );
         assert_eq!(patch_res, JNI_OK);
 
         let data_res = Java_com_walzer32_loader_Walzer32Engine_nativeMountAppDataDir(
+            env,
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            pkg.as_ptr(),
-            pkg.len(),
+            pkg,
         );
         assert_eq!(data_res, JNI_OK);
     }
@@ -117,4 +119,26 @@ fn test_jni_exports_obb_mount() {
     let patch_resolved = vfs.get_file(patch_path);
     assert!(patch_resolved.is_some());
     assert_eq!(patch_resolved.unwrap().as_ref(), obb_data);
+}
+
+#[test]
+fn test_session_default_package_identity_and_configure() {
+    let mut session = Walzer32Session::new(GuestAddr::new(0x7000_0000), 0x200_0000).unwrap();
+    assert_eq!(session.jni.package_name, "com.walzer32.loader");
+    assert_eq!(session.jni.app_label, "Walzer32 App");
+    assert_eq!(session.jni.version_name, "1.0");
+
+    session.configure_package_identity(
+        "com.example.demo",
+        Some("2.5.1"),
+        Some("Demo App"),
+    );
+    assert_eq!(session.jni.package_name, "com.example.demo");
+    assert_eq!(session.jni.version_name, "2.5.1");
+    assert_eq!(session.jni.app_label, "Demo App");
+    assert_eq!(session.jni.documents_dir, "/data/user/0/com.example.demo/files");
+    assert_eq!(
+        session.engine.vfs().unwrap().resolve_path("/data/user/0/com.example.demo/files/cfg.ini"),
+        "/data/data/com.example.demo/files/cfg.ini"
+    );
 }

@@ -1,4 +1,8 @@
+#[path = "jni_mock/mod.rs"]
+mod jni_mock;
+
 use byteorder::{ByteOrder, LittleEndian};
+use jni_mock::MockJniEnv;
 use std::ptr;
 use walzer32_android::*;
 use walzer32_elf::{
@@ -97,9 +101,12 @@ fn test_android_session_and_jni_exports() {
         // 1. Reset any previous state
         Java_com_walzer32_loader_Walzer32Engine_nativeReset(ptr::null_mut(), ptr::null_mut());
 
+        let mock_jni = MockJniEnv::new();
+        let env = mock_jni.env_ptr();
+
         // 2. Initialize engine
         let init_res = Java_com_walzer32_loader_Walzer32Engine_nativeInit(
-            ptr::null_mut(),
+            env,
             ptr::null_mut(),
             ptr::null_mut(),
         );
@@ -114,14 +121,13 @@ fn test_android_session_and_jni_exports() {
 
         // 4. Load the 32-bit calculator .so
         let elf_bytes = build_arm32_calculator_so();
-        let lib_name = b"libcalc.so";
+        let lib_name = mock_jni.new_string("libcalc.so");
+        let elf_arr = mock_jni.new_byte_array(&elf_bytes);
         let load_res = Java_com_walzer32_loader_Walzer32Engine_nativeLoadLibraryBytes(
+            env,
             ptr::null_mut(),
-            ptr::null_mut(),
-            lib_name.as_ptr(),
-            lib_name.len(),
-            elf_bytes.as_ptr(),
-            elf_bytes.len(),
+            lib_name,
+            elf_arr,
         );
         assert_eq!(load_res, JNI_OK);
 

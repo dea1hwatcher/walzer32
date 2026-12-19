@@ -1,4 +1,8 @@
+#[path = "jni_mock/mod.rs"]
+mod jni_mock;
+
 use std::ptr;
+use jni_mock::MockJniEnv;
 use walzer32_android::jni_exports::*;
 use walzer32_android::session::{reset_session, Walzer32Session};
 use walzer32_bridge::{AudioFormat, SL_PLAYSTATE_PLAYING};
@@ -45,7 +49,8 @@ fn test_android_session_audio_streaming() {
 fn test_android_jni_audio_exports() {
     reset_session();
 
-    let env = ptr::null_mut();
+    let mock_jni = MockJniEnv::new();
+    let env = mock_jni.env_ptr();
     let clazz = ptr::null_mut();
 
     // 1. Initialize engine
@@ -57,17 +62,17 @@ fn test_android_jni_audio_exports() {
     assert_eq!(vol_res, JNI_OK);
 
     // 3. Render PCM audio via JNI (initially empty buffer -> underrun with silence fill)
-    let mut pcm_out = [1234i16; 64];
+    let pcm_arr = mock_jni.new_short_array(64);
     let rendered = unsafe {
         Java_com_walzer32_loader_Walzer32Engine_nativeRenderAudioPcm(
             env,
             clazz,
-            pcm_out.as_mut_ptr(),
-            pcm_out.len(),
+            pcm_arr,
+            64,
         )
     };
     assert_eq!(rendered, 0); // 0 valid frames available
-    for &sample in &pcm_out {
+    for sample in mock_jni.read_short_array(pcm_arr) {
         assert_eq!(sample, 0); // filled with silence
     }
 

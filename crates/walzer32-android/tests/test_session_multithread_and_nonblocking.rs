@@ -1,3 +1,7 @@
+#[path = "jni_mock/mod.rs"]
+mod jni_mock;
+
+use jni_mock::MockJniEnv;
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
@@ -160,9 +164,16 @@ fn test_jni_nonblocking_while_session_locked() {
         session.sync_fast_channels();
     }
 
+    // Verify same-thread reentrant acquisition fails fast with ReentrantLock instead of deadlocking
+    assert!(matches!(
+        get_or_init_session(),
+        Err(walzer32_android::SessionError::ReentrantLock)
+    ));
+
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || unsafe {
-        let env = std::ptr::null_mut();
+        let mock_jni = MockJniEnv::new();
+        let env = mock_jni.env_ptr();
         let clazz = std::ptr::null_mut();
 
         assert_eq!(
@@ -186,30 +197,29 @@ fn test_jni_nonblocking_while_session_locked() {
             JNI_OK
         );
 
-        let mut pcm = vec![0i16; 16];
+        let pcm_arr = mock_jni.new_short_array(16);
         let frames = Java_com_walzer32_loader_Walzer32Engine_nativeRenderAudioPcm(
             env,
             clazz,
-            pcm.as_mut_ptr(),
-            pcm.len(),
+            pcm_arr,
+            16,
         );
+        let pcm = mock_jni.read_short_array(pcm_arr);
         let lat = Java_com_walzer32_loader_Walzer32Engine_nativeGetAudioLatencyMs(env, clazz);
         let wm = Java_com_walzer32_loader_Walzer32Engine_nativeGetAudioWatermarkRatio(env, clazz);
 
-        let mut hud_buf = vec![0u8; 512];
-        let hud_len = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryHud(
-            env,
-            clazz,
-            hud_buf.as_mut_ptr(),
-            hud_buf.len(),
-        );
-        let mut json_buf = vec![0u8; 512];
-        let json_len = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryJson(
-            env,
-            clazz,
-            json_buf.as_mut_ptr(),
-            json_buf.len(),
-        );
+        let hud_jstr = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryHud(env, clazz);
+        let hud_len = if hud_jstr.is_null() {
+            0
+        } else {
+            mock_jni.read_string(hud_jstr).len()
+        };
+        let json_jstr = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryJson(env, clazz);
+        let json_len = if json_jstr.is_null() {
+            0
+        } else {
+            mock_jni.read_string(json_jstr).len()
+        };
 
         tx.send((frames, pcm, lat, wm, hud_len, json_len)).unwrap();
     });

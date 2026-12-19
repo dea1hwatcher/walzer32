@@ -1,6 +1,7 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use thiserror::Error;
 use walzer32_apk::{ApkError, ApkPackage};
 use walzer32_bridge::{
@@ -56,6 +57,44 @@ struct HostJniNativeMethod {
     fn_ptr: *const std::ffi::c_void,
 }
 
+pub type HostRegistrationBatch =
+    Vec<(String, Vec<(std::ffi::CString, std::ffi::CString, usize)>)>;
+
+/// Executes pending ART `RegisterNatives` calls outside the `SESSION_STATE` lock
+/// so class initialization (`<clinit>`) cannot self-deadlock on re-entry.
+pub fn apply_host_jni_registrations(
+    host_jni_env: usize,
+    host_class_loader: usize,
+    registrations: &HostRegistrationBatch,
+) -> HashSet<String> {
+    let mut registered = HashSet::new();
+    if host_jni_env == 0 || registrations.is_empty() {
+        return registered;
+    }
+    for (class_name, host_methods) in registrations {
+        if !host_methods.is_empty() {
+            let rc = unsafe {
+                register_natives_on_host_env(
+                    host_jni_env,
+                    host_class_loader,
+                    class_name,
+                    host_methods,
+                )
+            };
+            log_i!(
+                "Walzer32: ART RegisterNatives({}) for {} method(s) -> {}",
+                class_name,
+                host_methods.len(),
+                rc
+            );
+            if rc == 0 {
+                registered.insert(class_name.clone());
+            }
+        }
+    }
+    registered
+}
+
 /// Universal 64-bit->32-bit FFI trampoline invoked by generated AArch64 JNI thunks.
 /// Marshals `HostJniCallFrame` arguments into AAPCS32 softfp and executes the guest 32-bit function.
 #[unsafe(no_mangle)]
@@ -67,36 +106,205 @@ pub unsafe extern "C" fn walzer32_universal_jni_dispatcher(
         return 0;
     }
     let frame_copy = unsafe { *frame };
-    let Ok(mut guard) = get_or_init_session() else {
-        return 0;
-    };
-    let Some(session) = guard.as_mut() else {
-        return 0;
-    };
     let desc = unsafe { &*(descriptor_ptr as *const UniversalJniDescriptor) }.clone();
-    let args32 =
-        marshal_host_jni_frame_to_aapcs32(&desc.parsed_sig, &frame_copy, &mut session.jni);
-    match session.call_native(desc.guest_fn_ptr, &args32) {
-        Ok(r0) => {
-            let r1 = session.engine.cpu.reg(Reg::R1);
-            unpack_guest_return_to_host_u64(desc.parsed_sig.ret, r0, r1, &session.jni)
-        }
-        Err(e) => {
-            log_e!(
-                "Walzer32: Universal JNI dispatch failed for {}.{}{}: {:?}",
-                desc.class_name,
-                desc.method_name,
-                desc.signature,
-                e
-            );
-            0
+    let (result, host_env, host_loader, pending_regs) = {
+        let Ok(mut guard) = get_or_init_session() else {
+            return 0;
+        };
+        let Some(session) = guard.as_mut() else {
+            return 0;
+        };
+        let args32 =
+            marshal_host_jni_frame_to_aapcs32(&desc.parsed_sig, &frame_copy, &mut session.jni);
+        let out = match session.call_native(desc.guest_fn_ptr, &args32) {
+            Ok(r0) => {
+                let r1 = session.engine.cpu.reg(Reg::R1);
+                unpack_guest_return_to_host_u64(desc.parsed_sig.ret, r0, r1, &session.jni)
+            }
+            Err(e) => {
+                log_e!(
+                    "Walzer32: Universal JNI dispatch failed for {}.{}{}: {:?}",
+                    desc.class_name,
+                    desc.method_name,
+                    desc.signature,
+                    e
+                );
+                0
+            }
+        };
+        let (env, loader, regs) = session.take_pending_host_registrations();
+        (out, env, loader, regs)
+    };
+    if !pending_regs.is_empty() {
+        let newly_registered = apply_host_jni_registrations(host_env, host_loader, &pending_regs);
+        if !newly_registered.is_empty() {
+            if let Ok(mut guard) = get_or_init_session() {
+                if let Some(session) = guard.as_mut() {
+                    session.registered_host_classes.extend(newly_registered);
+                }
+            }
         }
     }
+    result
+}
+
+#[cfg(target_os = "android")]
+unsafe fn query_context_class_loader(env_ptr: *mut std::ffi::c_void, vtable: *const usize) -> *mut std::ffi::c_void {
+    unsafe {
+        let find_class: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> *mut std::ffi::c_void =
+            std::mem::transmute(*vtable.add(6));
+        let get_static_method_id: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_void =
+            std::mem::transmute(*vtable.add(113));
+        let call_static_object_method: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+            std::mem::transmute(*vtable.add(114));
+        let get_method_id: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_void =
+            std::mem::transmute(*vtable.add(33));
+        let call_object_method: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+            std::mem::transmute(*vtable.add(34));
+        let delete_local_ref: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) =
+            std::mem::transmute(*vtable.add(23));
+        let exception_clear: unsafe extern "C" fn(*mut std::ffi::c_void) =
+            std::mem::transmute(*vtable.add(17));
+        let exception_check: unsafe extern "C" fn(*mut std::ffi::c_void) -> u8 =
+            std::mem::transmute(*vtable.add(228));
+
+        let thread_cls = find_class(env_ptr, b"java/lang/Thread\0".as_ptr() as _);
+        if thread_cls.is_null() || exception_check(env_ptr) != 0 {
+            exception_clear(env_ptr);
+            return std::ptr::null_mut();
+        }
+        let cur_thread_mid = get_static_method_id(
+            env_ptr,
+            thread_cls,
+            b"currentThread\0".as_ptr() as _,
+            b"()Ljava/lang/Thread;\0".as_ptr() as _,
+        );
+        if cur_thread_mid.is_null() || exception_check(env_ptr) != 0 {
+            exception_clear(env_ptr);
+            delete_local_ref(env_ptr, thread_cls);
+            return std::ptr::null_mut();
+        }
+        let cur_thread = call_static_object_method(env_ptr, thread_cls, cur_thread_mid);
+        if cur_thread.is_null() || exception_check(env_ptr) != 0 {
+            exception_clear(env_ptr);
+            delete_local_ref(env_ptr, thread_cls);
+            return std::ptr::null_mut();
+        }
+        let get_ccl_mid = get_method_id(
+            env_ptr,
+            thread_cls,
+            b"getContextClassLoader\0".as_ptr() as _,
+            b"()Ljava/lang/ClassLoader;\0".as_ptr() as _,
+        );
+        delete_local_ref(env_ptr, thread_cls);
+        if get_ccl_mid.is_null() || exception_check(env_ptr) != 0 {
+            exception_clear(env_ptr);
+            delete_local_ref(env_ptr, cur_thread);
+            return std::ptr::null_mut();
+        }
+        let loader = call_object_method(env_ptr, cur_thread, get_ccl_mid);
+        delete_local_ref(env_ptr, cur_thread);
+        if loader.is_null() || exception_check(env_ptr) != 0 {
+            exception_clear(env_ptr);
+            return std::ptr::null_mut();
+        }
+        loader
+    }
+}
+
+#[cfg(target_os = "android")]
+unsafe fn resolve_host_jclass(
+    env_ptr: *mut std::ffi::c_void,
+    vtable: *const usize,
+    host_class_loader: usize,
+    class_name: &str,
+) -> *mut std::ffi::c_void {
+    let find_class: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> *mut std::ffi::c_void =
+        unsafe { std::mem::transmute(*vtable.add(6)) };
+    let delete_local_ref: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) =
+        unsafe { std::mem::transmute(*vtable.add(23)) };
+    let get_static_method_id: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *const std::ffi::c_char, *const std::ffi::c_char) -> *mut std::ffi::c_void =
+        unsafe { std::mem::transmute(*vtable.add(113)) };
+    let call_static_object_method: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, u8, *mut std::ffi::c_void) -> *mut std::ffi::c_void =
+        unsafe { std::mem::transmute(*vtable.add(114)) };
+    let new_string_utf: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> *mut std::ffi::c_void =
+        unsafe { std::mem::transmute(*vtable.add(167)) };
+    let exception_clear: unsafe extern "C" fn(*mut std::ffi::c_void) =
+        unsafe { std::mem::transmute(*vtable.add(17)) };
+    let exception_check: unsafe extern "C" fn(*mut std::ffi::c_void) -> u8 =
+        unsafe { std::mem::transmute(*vtable.add(228)) };
+
+    // Try to load class with initialize = false via Class.forName(name, false, loader)
+    // to avoid prematurely firing <clinit> before native methods are registered.
+    let mut clazz: *mut std::ffi::c_void = std::ptr::null_mut();
+    let dotted_name = class_name.replace('/', ".");
+    let mut owned_local_loader: *mut std::ffi::c_void = std::ptr::null_mut();
+    let loader_ptr = if host_class_loader != 0 {
+        host_class_loader as *mut std::ffi::c_void
+    } else {
+        owned_local_loader = unsafe { query_context_class_loader(env_ptr, vtable) };
+        owned_local_loader
+    };
+
+    if !loader_ptr.is_null() {
+        let class_cls = unsafe { find_class(env_ptr, b"java/lang/Class\0".as_ptr() as _) };
+        if !class_cls.is_null() && unsafe { exception_check(env_ptr) } == 0 {
+            let for_name_mid = unsafe {
+                get_static_method_id(
+                    env_ptr,
+                    class_cls,
+                    b"forName\0".as_ptr() as _,
+                    b"(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;\0".as_ptr() as _,
+                )
+            };
+            if !for_name_mid.is_null() && unsafe { exception_check(env_ptr) } == 0 {
+                if let Ok(dotted_cstr) = std::ffi::CString::new(dotted_name.as_str()) {
+                    let jstr = unsafe { new_string_utf(env_ptr, dotted_cstr.as_ptr()) };
+                    if !jstr.is_null() && unsafe { exception_check(env_ptr) } == 0 {
+                        let res = unsafe {
+                            call_static_object_method(
+                                env_ptr,
+                                class_cls,
+                                for_name_mid,
+                                jstr,
+                                0u8, // JNI_FALSE: initialize = false
+                                loader_ptr,
+                            )
+                        };
+                        unsafe { delete_local_ref(env_ptr, jstr) };
+                        if !res.is_null() && unsafe { exception_check(env_ptr) } == 0 {
+                            clazz = res;
+                        } else {
+                            unsafe { exception_clear(env_ptr) };
+                        }
+                    }
+                }
+            }
+            unsafe { delete_local_ref(env_ptr, class_cls) };
+        }
+    }
+
+    if !owned_local_loader.is_null() {
+        unsafe { delete_local_ref(env_ptr, owned_local_loader) };
+    }
+
+    if clazz.is_null() {
+        let Ok(cls_cstr) = std::ffi::CString::new(class_name.replace('.', "/")) else {
+            return std::ptr::null_mut();
+        };
+        clazz = unsafe { find_class(env_ptr, cls_cstr.as_ptr()) };
+        if clazz.is_null() || unsafe { exception_check(env_ptr) } != 0 {
+            unsafe { exception_clear(env_ptr) };
+            return std::ptr::null_mut();
+        }
+    }
+    clazz
 }
 
 #[cfg(target_os = "android")]
 unsafe fn register_natives_on_host_env(
     host_jni_env: usize,
+    host_class_loader: usize,
     class_name: &str,
     methods: &[(std::ffi::CString, std::ffi::CString, usize)],
 ) -> i32 {
@@ -108,9 +316,8 @@ unsafe fn register_natives_on_host_env(
     if vtable.is_null() {
         return -1;
     }
-    // JNIEnv table indices: FindClass = 6, ExceptionClear = 17, RegisterNatives = 215, ExceptionCheck = 228
-    let find_class: unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> *mut std::ffi::c_void =
-        unsafe { std::mem::transmute(*vtable.add(6)) };
+    let delete_local_ref: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) =
+        unsafe { std::mem::transmute(*vtable.add(23)) };
     let exception_clear: unsafe extern "C" fn(*mut std::ffi::c_void) =
         unsafe { std::mem::transmute(*vtable.add(17)) };
     let register_natives: unsafe extern "C" fn(
@@ -122,12 +329,8 @@ unsafe fn register_natives_on_host_env(
     let exception_check: unsafe extern "C" fn(*mut std::ffi::c_void) -> u8 =
         unsafe { std::mem::transmute(*vtable.add(228)) };
 
-    let Ok(cls_cstr) = std::ffi::CString::new(class_name.replace('.', "/")) else {
-        return -1;
-    };
-    let clazz = unsafe { find_class(env_ptr, cls_cstr.as_ptr()) };
-    if clazz.is_null() || unsafe { exception_check(env_ptr) } != 0 {
-        unsafe { exception_clear(env_ptr) };
+    let clazz = unsafe { resolve_host_jclass(env_ptr, vtable, host_class_loader, class_name) };
+    if clazz.is_null() {
         return -1;
     }
 
@@ -144,16 +347,86 @@ unsafe fn register_natives_on_host_env(
     if unsafe { exception_check(env_ptr) } != 0 {
         unsafe { exception_clear(env_ptr) };
     }
+    unsafe { delete_local_ref(env_ptr, clazz) };
     rc
+}
+
+#[cfg(target_os = "android")]
+unsafe fn unregister_natives_and_release_loader_on_host_env(
+    host_java_vm: usize,
+    fallback_jni_env: usize,
+    host_class_loader: usize,
+    registered_classes: &HashSet<String>,
+) {
+    let mut env_ptr = fallback_jni_env as *mut std::ffi::c_void;
+    if host_java_vm != 0 {
+        let vm_ptr = host_java_vm as *mut std::ffi::c_void;
+        let vm_table = unsafe { *(vm_ptr as *const *const usize) };
+        if !vm_table.is_null() {
+            let get_env: unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                *mut *mut std::ffi::c_void,
+                i32,
+            ) -> i32 = unsafe { std::mem::transmute(*vm_table.add(6)) };
+            let mut active_env: *mut std::ffi::c_void = std::ptr::null_mut();
+            if unsafe { get_env(vm_ptr, &mut active_env, 0x0001_0006) } == 0
+                && !active_env.is_null()
+            {
+                env_ptr = active_env;
+            }
+        }
+    }
+    if env_ptr.is_null() {
+        return;
+    }
+    let vtable = unsafe { *(env_ptr as *const *const usize) };
+    if vtable.is_null() {
+        return;
+    }
+    let delete_global_ref: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) =
+        unsafe { std::mem::transmute(*vtable.add(22)) };
+    let delete_local_ref: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) =
+        unsafe { std::mem::transmute(*vtable.add(23)) };
+    let unregister_natives: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> i32 =
+        unsafe { std::mem::transmute(*vtable.add(216)) };
+    let exception_clear: unsafe extern "C" fn(*mut std::ffi::c_void) =
+        unsafe { std::mem::transmute(*vtable.add(17)) };
+    let exception_check: unsafe extern "C" fn(*mut std::ffi::c_void) -> u8 =
+        unsafe { std::mem::transmute(*vtable.add(228)) };
+
+    for class_name in registered_classes {
+        let clazz = unsafe { resolve_host_jclass(env_ptr, vtable, host_class_loader, class_name) };
+        if !clazz.is_null() {
+            let _ = unsafe { unregister_natives(env_ptr, clazz) };
+            if unsafe { exception_check(env_ptr) } != 0 {
+                unsafe { exception_clear(env_ptr) };
+            }
+            unsafe { delete_local_ref(env_ptr, clazz) };
+        }
+    }
+
+    if host_class_loader != 0 {
+        unsafe { delete_global_ref(env_ptr, host_class_loader as *mut std::ffi::c_void) };
+    }
 }
 
 #[cfg(not(target_os = "android"))]
 unsafe fn register_natives_on_host_env(
     _host_jni_env: usize,
+    _host_class_loader: usize,
     _class_name: &str,
     _methods: &[(std::ffi::CString, std::ffi::CString, usize)],
 ) -> i32 {
     0
+}
+
+#[cfg(not(target_os = "android"))]
+unsafe fn unregister_natives_and_release_loader_on_host_env(
+    _host_java_vm: usize,
+    _fallback_jni_env: usize,
+    _host_class_loader: usize,
+    _registered_classes: &HashSet<String>,
+) {
 }
 
 /// Lock-free / ultra-short-lock channels for UI, Audio, and Telemetry JNI calls so they never
@@ -296,6 +569,8 @@ pub enum SessionError {
     Loader(#[from] LoaderError),
     #[error("APK parsing error: {0}")]
     Apk(#[from] ApkError),
+    #[error("Guest APK: {0}")]
+    ModuleGuest(String),
     #[error("Execution error: {0}")]
     Engine(#[from] walzer32_rt::EngineError),
     #[error("Session not initialized")]
@@ -304,6 +579,8 @@ pub enum SessionError {
     LibraryNotFound(String),
     #[error("Symbol not found: {0}")]
     SymbolNotFound(String),
+    #[error("Reentrant access to active session on the same thread")]
+    ReentrantLock,
 }
 
 /// Global DBT Execution Session for Android Runtime
@@ -327,9 +604,13 @@ pub struct Walzer32Session {
     pub guest_native_callbacks_ptr: u32,
     pub host_java_vm: usize,
     pub host_jni_env: usize,
+    pub host_class_loader: usize,
     pub jni_thunk_pool: JitPool,
     pub jni_descriptors: Vec<Box<UniversalJniDescriptor>>,
     pub compiled_jni_thunks: HashMap<(String, String, String), CompiledJniThunk>,
+    pub pending_host_registrations:
+        HashMap<String, Vec<(std::ffi::CString, std::ffi::CString, usize)>>,
+    pub registered_host_classes: HashSet<String>,
     pub initialized: bool,
     pub active_mt_runtime: Option<SharedGuestRuntime>,
     pub main_stack_top: GuestAddr,
@@ -369,9 +650,12 @@ impl Walzer32Session {
         let asset_stubs = arena_base.add(0x800_000);
         let hw_buffer_stubs = arena_base.add(0x900_000);
         #[cfg(target_os = "android")]
-        let mmap_base = GuestAddr::new(0x7800_0000);
+        let (mmap_base, mmap_limit) = (GuestAddr::new(0x2000_0000), GuestAddr::new(0x3F00_0000));
         #[cfg(not(target_os = "android"))]
-        let mmap_base = arena_base.add(0xC00_000);
+        let (mmap_base, mmap_limit) = (
+            arena_base.add(0xC00_000),
+            GuestAddr::new(arena_base.as_u32().saturating_add(arena_size.min(u32::MAX as usize) as u32)),
+        );
         let lib_load_base = arena_base.add(0x100_0000);
 
         #[cfg(target_os = "android")]
@@ -415,7 +699,39 @@ impl Walzer32Session {
         let gles = GlesBridge::new(gles_stubs, gles_heap);
         gles.install_stubs(&mut mem)?;
 
-        let jni = JniBridge::new(jni_base);
+        let mut jni = JniBridge::new(jni_base);
+
+        let mut detected_pkg = "com.walzer32.loader".to_string();
+        if let Ok(cmdline) = std::fs::read_to_string("/proc/self/cmdline") {
+            let name = cmdline.trim_matches('\0').trim();
+            if !name.is_empty() {
+                detected_pkg = name.to_string();
+            }
+        }
+
+        let mut detected_apk = String::new();
+        if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+            for line in maps.lines() {
+                if line.contains(&detected_pkg) && line.contains("base.apk") {
+                    if let Some(idx) = line.find("/data/app/") {
+                        detected_apk = line[idx..].trim().to_string();
+                        break;
+                    }
+                }
+            }
+        }
+
+        jni.package_name = detected_pkg.clone();
+        jni.apk_path = detected_apk.clone();
+        jni.documents_dir = format!("/data/user/0/{}/files", detected_pkg);
+        jni.tmp_dir = format!("/data/user/0/{}/cache", detected_pkg);
+        jni.app_data_dir = jni.documents_dir.clone();
+
+        bionic.vfs.mount_app_data_dir(&detected_pkg);
+
+        log_i!("Walzer32 JNI: package_name='{}', apk_path='{}'", detected_pkg, detected_apk);
+        log_i!("Walzer32 JNI: documents_dir='{}', tmp_dir='{}'", jni.documents_dir, jni.tmp_dir);
+
         jni.install(&mut mem)?;
 
         let audio = AudioBridge::with_stub_base(audio_stubs);
@@ -450,8 +766,11 @@ impl Walzer32Session {
         }
 
         engine.cpu.set_sp(stack_top.as_u32() - 0x1000);
-        bionic.set_mmap_current(mmap_base);
-        engine.set_mmap_base(mmap_base);
+        engine.set_mmap_bounds(mmap_base, mmap_limit);
+        bionic.set_mmap_bounds(mmap_base, mmap_limit);
+        if let Some(cursor) = engine.enable_shared_mmap() {
+            bionic.set_shared_mmap(cursor);
+        }
         engine.sync_signal_state(&bionic.signal_state);
         if let Some(futex) = engine.futex_manager() {
             bionic.enable_multithreading(futex);
@@ -478,9 +797,12 @@ impl Walzer32Session {
             guest_native_callbacks_ptr: 0,
             host_java_vm: 0,
             host_jni_env: 0,
+            host_class_loader: 0,
             jni_thunk_pool: JitPool::new(),
             jni_descriptors: Vec::new(),
             compiled_jni_thunks: HashMap::new(),
+            pending_host_registrations: HashMap::new(),
+            registered_host_classes: HashSet::new(),
             initialized: true,
             active_mt_runtime: None,
             main_stack_top: stack_top,
@@ -489,21 +811,64 @@ impl Walzer32Session {
         Ok(session)
     }
 
+    /// Updates package name, version name, app label, and guest app-data directories cleanly.
+    pub fn configure_package_identity(
+        &mut self,
+        package_name: &str,
+        version_name: Option<&str>,
+        app_label: Option<&str>,
+    ) {
+        if package_name.is_empty() {
+            return;
+        }
+        self.jni.package_name = package_name.to_string();
+        self.jni.documents_dir = format!("/data/user/0/{}/files", package_name);
+        self.jni.tmp_dir = format!("/data/user/0/{}/cache", package_name);
+        self.jni.app_data_dir = self.jni.documents_dir.clone();
+        if let Some(ver) = version_name.filter(|v| !v.is_empty()) {
+            self.jni.version_name = ver.to_string();
+        }
+        if let Some(label) = app_label.filter(|l| !l.is_empty()) {
+            self.jni.app_label = label.to_string();
+        }
+        self.mount_app_data_dir(package_name);
+    }
+
     /// Attach an APK package by raw bytes and expose bundled 32-bit `.so` libraries in VFS for dynamic `dlopen`.
     pub fn attach_apk(&mut self, apk_bytes: Vec<u8>) {
         let _ = self.asset.load_apk(&apk_bytes);
         if let Ok(apk) = ApkPackage::open(&apk_bytes) {
-            for lib in apk.arm32_libraries() {
-                if let Ok(bytes) = apk.extract_library(&lib.filename) {
-                    let arc = std::sync::Arc::new(bytes);
-                    for path in [
-                        format!("/lib/armeabi-v7a/{}", lib.filename),
-                        format!("/data/app/lib/arm/{}", lib.filename),
-                    ] {
-                        self.bionic.vfs.register_file_arc(&path, std::sync::Arc::clone(&arc));
-                        if let Some(vfs) = self.engine.vfs_mut() {
-                            vfs.register_file_arc(&path, std::sync::Arc::clone(&arc));
-                        }
+            let identity = apk.manifest.as_ref().map(|m| {
+                (
+                    m.package_name.clone(),
+                    m.version_name.clone(),
+                    m.application_name.clone(),
+                )
+            });
+            let extracted_libs: Vec<(String, std::sync::Arc<Vec<u8>>)> = apk
+                .arm32_libraries()
+                .into_iter()
+                .filter_map(|lib| {
+                    apk.extract_library(&lib.filename)
+                        .ok()
+                        .map(|bytes| (lib.filename.clone(), std::sync::Arc::new(bytes)))
+                })
+                .collect();
+            drop(apk);
+
+            if let Some((pkg, ver, app_name)) = identity {
+                if !pkg.is_empty() {
+                    self.configure_package_identity(&pkg, ver.as_deref(), app_name.as_deref());
+                }
+            }
+            for (filename, arc) in extracted_libs {
+                for path in [
+                    format!("/lib/armeabi-v7a/{}", filename),
+                    format!("/data/app/lib/arm/{}", filename),
+                ] {
+                    self.bionic.vfs.register_file_arc(&path, std::sync::Arc::clone(&arc));
+                    if let Some(vfs) = self.engine.vfs_mut() {
+                        vfs.register_file_arc(&path, std::sync::Arc::clone(&arc));
                     }
                 }
             }
@@ -566,21 +931,31 @@ impl Walzer32Session {
         composite.add(&self.asset);
         composite.add(&self.hardware_buffer);
         composite.add(&self.vulkan);
-        composite.add(&self.bionic);
-
-        struct LoadedMapResolver<'a>(&'a HashMap<String, LoadedLibrary>);
-        impl<'a> SymbolResolver for LoadedMapResolver<'a> {
+        // BionicBridge::resolve also searches every previously registered DSO
+        // in load order. For relocations, check direct dependencies in the
+        // importer's DT_NEEDED order before that global fallback. For example,
+        // libobjc and libdispatch both supply incompatible Blocks runtimes.
+        struct ImportScope<'a> {
+            bionic: &'a BionicBridge,
+            direct: Vec<&'a LoadedLibrary>,
+        }
+        impl SymbolResolver for ImportScope<'_> {
             fn resolve(&self, sym: &str) -> Option<GuestAddr> {
-                for lib in self.0.values() {
-                    if let Some(addr) = lib.find_symbol(sym) {
-                        return Some(addr);
-                    }
-                }
-                None
+                self.bionic.symbol_table.get(sym).copied()
+                    .or_else(|| self.direct.iter().find_map(|lib| lib.find_symbol(sym)))
+                    .or_else(|| self.bionic.dso_registry.resolve(sym))
             }
         }
-        let map_resolver = LoadedMapResolver(&self.loaded_libraries);
-        composite.add(&map_resolver);
+        let needed = ElfParser::parse(elf_bytes).map_err(LoaderError::from)?.needed_libraries();
+        let scope = ImportScope {
+            bionic: &self.bionic,
+            direct: needed.iter().filter_map(|path| {
+                let name = path.rsplit('/').next()?;
+                self.loaded_libraries.get(name)
+                    .or_else(|| self.bionic.dso_registry.find_by_soname(name).map(|(_, lib)| lib))
+            }).collect(),
+        };
+        composite.add(&scope);
 
         let mut loaded = ElfLoader::load(elf_bytes, load_addr, &mut self.engine.mem, &composite)?;
         if loaded.soname.is_none() {
@@ -594,6 +969,7 @@ impl Walzer32Session {
         self.loaded_libraries.insert(basename.to_string(), loaded.clone());
         let _ = self.bionic.register_library(loaded.clone());
         self.jni_registry.register_library(&loaded);
+        self.sync_virtual_proc_maps();
 
         // Automatic AOT translation cache loading & pre-compilation
         if let Some(ref dir) = self.aot_cache_dir {
@@ -657,7 +1033,7 @@ impl Walzer32Session {
             }
             self.engine.cpu = saved_cpu;
         }
-        let _ = self.flush_pending_jni_registrations();
+        let _ = self.compile_pending_jni_registrations();
 
         Ok(loaded)
     }
@@ -711,15 +1087,13 @@ impl Walzer32Session {
         Some(compiled)
     }
 
-    /// Compiles pending guest `RegisterNatives` calls into executable AArch64 thunks and
-    /// registers them with host ART when `host_jni_env` is bound.
-    pub fn flush_pending_jni_registrations(&mut self) -> usize {
+    /// Compiles pending guest `RegisterNatives` entries into executable AArch64 thunks
+    /// and stages them in `pending_host_registrations` without calling into ART yet.
+    pub fn compile_pending_jni_registrations(&mut self) -> usize {
         let pending = self.jni.take_pending_registrations();
         if pending.is_empty() {
             return 0;
         }
-        let mut by_class: HashMap<String, Vec<(std::ffi::CString, std::ffi::CString, usize)>> =
-            HashMap::new();
         let mut total = 0usize;
         for reg in pending {
             if let Some(compiled) = self.compile_jni_thunk(
@@ -732,7 +1106,7 @@ impl Walzer32Session {
                     std::ffi::CString::new(reg.method.name.as_str()),
                     std::ffi::CString::new(reg.method.signature.as_str()),
                 ) {
-                    by_class
+                    self.pending_host_registrations
                         .entry(reg.class_name)
                         .or_default()
                         .push((c_name, c_sig, compiled.host_fn_ptr));
@@ -740,22 +1114,28 @@ impl Walzer32Session {
                 total += 1;
             }
         }
-        if self.host_jni_env != 0 {
-            for (class_name, host_methods) in by_class {
-                if !host_methods.is_empty() {
-                    let rc = unsafe {
-                        register_natives_on_host_env(self.host_jni_env, &class_name, &host_methods)
-                    };
-                    log_i!(
-                        "Walzer32: ART RegisterNatives({}) for {} method(s) -> {}",
-                        class_name,
-                        host_methods.len(),
-                        rc
-                    );
-                }
-            }
-        }
         total
+    }
+
+    /// Compiles any queued guest `RegisterNatives` calls and extracts the batch
+    /// so the caller can execute host ART `RegisterNatives` after dropping `SessionGuard`.
+    pub fn take_pending_host_registrations(&mut self) -> (usize, usize, HostRegistrationBatch) {
+        let _ = self.compile_pending_jni_registrations();
+        let batch: HostRegistrationBatch = self.pending_host_registrations.drain().collect();
+        (self.host_jni_env, self.host_class_loader, batch)
+    }
+
+    /// Compiles pending guest `RegisterNatives` calls into executable AArch64 thunks and
+    /// registers them with host ART when `host_jni_env` is bound.
+    pub fn flush_pending_jni_registrations(&mut self) -> usize {
+        let newly_compiled = self.compile_pending_jni_registrations();
+        let batch: HostRegistrationBatch = self.pending_host_registrations.drain().collect();
+        if self.host_jni_env != 0 && !batch.is_empty() {
+            let registered =
+                apply_host_jni_registrations(self.host_jni_env, self.host_class_loader, &batch);
+            self.registered_host_classes.extend(registered);
+        }
+        newly_compiled
     }
 
     /// Returns the total GLES draw calls across both single-threaded and active multi-threaded runtimes.
@@ -768,6 +1148,17 @@ impl Walzer32Session {
             }
         }
         self.gles.total_draw_calls
+    }
+
+    pub fn gles_recent_draw_calls(&self) -> Vec<walzer32_bridge::DrawCallRecord> {
+        if let Some(rt) = &self.active_mt_runtime {
+            if let Some(g) = &rt.gles {
+                if let Ok(guard) = g.lock() {
+                    return guard.draw_calls.clone();
+                }
+            }
+        }
+        self.gles.draw_calls.clone()
     }
 
     /// Returns the total GLES swap buffers count across both single-threaded and active multi-threaded runtimes.
@@ -954,8 +1345,84 @@ impl Walzer32Session {
         }
         let saved_sp = self.engine.cpu.sp();
         let res = self.call_native_inner(fn_addr, args);
+        if let Err(ref err) = res {
+            self.log_call_error(fn_addr, err);
+        }
         self.engine.cpu.set_sp(saved_sp);
         res
+    }
+
+    fn resolve_addr_owner(&self, addr: u32) -> String {
+        let lookup = addr & !1;
+        for (name, lib) in &self.loaded_libraries {
+            let start = lib.load_base.as_u32();
+            let end = start.saturating_add(lib.total_size as u32);
+            if lookup >= start && lookup < end {
+                let mut best: Option<(&str, u32)> = None;
+                for (sym_name, sym_addr) in &lib.symbols {
+                    let s = sym_addr.as_u32() & !1;
+                    if s <= lookup && lookup - s < 0x10_0000 {
+                        let off = lookup - s;
+                        if best.map(|(_, prev)| off < prev).unwrap_or(true) {
+                            best = Some((sym_name.as_str(), off));
+                        }
+                    }
+                }
+                return match best {
+                    Some((sym, off)) => format!("{}+0x{:x} ({}+0x{:x})", name, lookup - start, sym, off),
+                    None => format!("{}+0x{:x}", name, lookup - start),
+                };
+            }
+        }
+        format!("0x{:08x}", addr)
+    }
+
+    fn log_call_error(&self, fn_addr: GuestAddr, err: &SessionError) {
+        let cpu = &self.engine.cpu;
+        let pc = cpu.pc().as_u32();
+        let lr = cpu.lr();
+        let sp = cpu.sp();
+        let vp = self
+            .active_mt_runtime
+            .as_ref()
+            .and_then(|rt| rt.gles.as_ref())
+            .and_then(|g| g.try_lock().ok().map(|l| l.viewport))
+            .unwrap_or(self.gles.viewport);
+        log_e!(
+            "Walzer32: Fault {:?} calling 0x{:08x}: pc={} lr={} sp=0x{:08x} cpsr={:?} vp={:?}",
+            err,
+            fn_addr.as_u32(),
+            self.resolve_addr_owner(pc),
+            self.resolve_addr_owner(lr),
+            sp,
+            cpu.cpsr,
+            vp,
+        );
+        log_e!(
+            "Walzer32: regs r0=0x{:08x} r1=0x{:08x} r2=0x{:08x} r3=0x{:08x} r4=0x{:08x} r5=0x{:08x} r6=0x{:08x} r7=0x{:08x} r8=0x{:08x} r9=0x{:08x} r10=0x{:08x} r11=0x{:08x} r12=0x{:08x}",
+            cpu.reg(Reg::R0), cpu.reg(Reg::R1), cpu.reg(Reg::R2), cpu.reg(Reg::R3),
+            cpu.reg(Reg::R4), cpu.reg(Reg::R5), cpu.reg(Reg::R6), cpu.reg(Reg::R7),
+            cpu.reg(Reg::R8), cpu.reg(Reg::R9), cpu.reg(Reg::R10), cpu.reg(Reg::R11),
+            cpu.reg(Reg::R12),
+        );
+        for i in 0..64u32 {
+            let w = self.engine.mem.read_u32(GuestAddr::new(sp.wrapping_add(i * 4))).unwrap_or(0);
+            let owner = self.resolve_addr_owner(w);
+            if owner != format!("0x{:08x}", w) || i < 4 {
+                log_e!("Walzer32:   [sp+0x{:02x}] = {}", i * 4, owner);
+            }
+        }
+        for row in (0..64u32).step_by(4) {
+            let off = row * 4;
+            let w0 = self.engine.mem.read_u32(GuestAddr::new(sp.wrapping_add(off))).unwrap_or(0);
+            let w1 = self.engine.mem.read_u32(GuestAddr::new(sp.wrapping_add(off + 4))).unwrap_or(0);
+            let w2 = self.engine.mem.read_u32(GuestAddr::new(sp.wrapping_add(off + 8))).unwrap_or(0);
+            let w3 = self.engine.mem.read_u32(GuestAddr::new(sp.wrapping_add(off + 12))).unwrap_or(0);
+            log_e!(
+                "Walzer32:   raw [sp+0x{:02x}]: {:08x} {:08x} {:08x} {:08x}",
+                off, w0, w1, w2, w3
+            );
+        }
     }
 
     fn call_native_inner(&mut self, fn_addr: GuestAddr, args: &[u32]) -> Result<u32, SessionError> {
@@ -981,24 +1448,6 @@ impl Walzer32Session {
         while (self.engine.cpu.pc().as_u32() & !1) != (SENTINEL_RETURN_ADDR & !1) {
             check_fastmem_fault(&mut self.engine)?;
 
-            let debug_pc = self.engine.cpu.pc().as_u32() & !1;
-            if (debug_pc & 0xfffff) == 0x5a710 {
-                let sp = self.engine.cpu.reg(walzer32_core::Reg::SP);
-                let r2 = self.engine.cpu.reg(walzer32_core::Reg::R2);
-                let r3 = self.engine.cpu.reg(walzer32_core::Reg::R3);
-                println!("=== DEBUG AT dictionaryWithObjectsAndKeys (pc=0x{:08x}, sp=0x{:08x}) ===", debug_pc, sp);
-                println!("  Pair 0: Obj=0x{:08x}, Key=0x{:08x}", r2, r3);
-                for i in 0..16 {
-                    let obj = self.engine.mem.read_u32(walzer32_core::GuestAddr::new(sp + i * 8)).unwrap_or(0);
-                    let key = self.engine.mem.read_u32(walzer32_core::GuestAddr::new(sp + i * 8 + 4)).unwrap_or(0);
-                    println!("  Pair {:02}: Obj=0x{:08x}, Key=0x{:08x}", i + 1, obj, key);
-                    if obj == 0 || key == 0 {
-                        println!("  -> hit 0 at pair index {}", i + 1);
-                        break;
-                    }
-                }
-            }
-
             match self.engine.step()? {
                 EngineStepResult::Syscall(_) => {
                     if let Some(imm) = self.engine.last_svc_imm() {
@@ -1014,7 +1463,7 @@ impl Walzer32Session {
                             &mut Some(&mut self.vulkan),
                         )?;
                     }
-                    let _ = self.flush_pending_jni_registrations();
+                    let _ = self.compile_pending_jni_registrations();
                     if let Some(req) = self.bionic.take_pending_dlopen() {
                         let saved_cpu = self.engine.cpu.clone();
                         let handle = match self.load_library_bytes(&req.filename, &req.elf_bytes) {
@@ -1072,74 +1521,10 @@ impl Walzer32Session {
                         sp,
                         self.engine.cpu.lr(),
                     );
-                    if imm == 0x44 || imm == 68 {
-                        let count = self.engine.mem.read_u32(GuestAddr::new(sp)).unwrap_or(0);
-                        let objs_ptr = self.engine.cpu.reg(Reg::R2);
-                        let keys_ptr = self.engine.cpu.reg(Reg::R3);
-                        println!("=== BREAKPOINT 44: dictionaryWithObjectsAndKeys count={} objs=0x{:08x} keys=0x{:08x} ===", count, objs_ptr, keys_ptr);
-                        for i in 0..count.min(32) {
-                            let obj = self.engine.mem.read_u32(GuestAddr::new(objs_ptr + i * 4)).unwrap_or(0);
-                            let key = self.engine.mem.read_u32(GuestAddr::new(keys_ptr + i * 4)).unwrap_or(0);
-                            let mut key_str = String::new();
-                            let chars_ptr = self.engine.mem.read_u32(GuestAddr::new(key + 4)).unwrap_or(0);
-                            for off in 0..32 {
-                                if let Ok(b) = self.engine.mem.read_u8(GuestAddr::new(chars_ptr + off)) {
-                                    if b == 0 { break; }
-                                    key_str.push(b as char);
-                                }
-                            }
-                            let isa = if obj >= 0x1000 {
-                                self.engine.mem.read_u32(GuestAddr::new(obj)).unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            println!("  Pair[{:02}]: obj=0x{:08x} (isa=0x{:08x}), key=0x{:08x} (\"{}\")", i, obj, isa, key, key_str);
-                        }
-                        println!("=== CALLER STACK AT SP=0x{:08x} (sp+0x240..0x2c0) ===", sp);
-                        for off in (0x240..=0x2c0).step_by(4) {
-                            let val = self.engine.mem.read_u32(GuestAddr::new(sp + off)).unwrap_or(0);
-                            println!("  [sp+0x{:03x}] (0x{:08x}) = 0x{:08x}", off, sp + off, val);
-                        }
-                    } else if imm == 0x45 || imm == 69 {
-                        println!("=== BREAKPOINT 45: after initWithObjects:count: returned r0=0x{:08x} ===", self.engine.cpu.reg(Reg::R0));
-                    } else if imm == 0x46 || imm == 70 {
-                        let sp = self.engine.cpu.sp();
-                        println!("=== BREAKPOINT 46: BEFORE arrayWithObjects: at _unlocalizedDefaults ===");
-                        println!("  receiver (r0): 0x{:08x}", self.engine.cpu.reg(Reg::R0));
-                        println!("  selector (r1): 0x{:08x}", self.engine.cpu.reg(Reg::R1));
-                        println!("  arg1 (r2): 0x{:08x}", self.engine.cpu.reg(Reg::R2));
-                        println!("  arg2 (r3): 0x{:08x}", self.engine.cpu.reg(Reg::R3));
-                        println!("  target (r5): 0x{:08x}", self.engine.cpu.reg(Reg::R5));
-                        for i in 0..6 {
-                            let val = self.engine.mem.read_u32(GuestAddr::new(sp + i * 4)).unwrap_or(0);
-                            println!("  stack[sp+0x{:02x}]: 0x{:08x}", i * 4, val);
-                        }
-                    } else if imm == 0x47 || imm == 71 {
-                        println!("=== BREAKPOINT 47: AFTER arrayWithObjects: at _unlocalizedDefaults ===");
-                        println!("  r0: 0x{:08x}", self.engine.cpu.reg(Reg::R0));
-                        println!("  r1: 0x{:08x}", self.engine.cpu.reg(Reg::R1));
-                        println!("  r2: 0x{:08x}", self.engine.cpu.reg(Reg::R2));
-                        println!("  r3: 0x{:08x}", self.engine.cpu.reg(Reg::R3));
-                        println!("  r4: 0x{:08x}", self.engine.cpu.reg(Reg::R4));
-                        println!("  r5: 0x{:08x}", self.engine.cpu.reg(Reg::R5));
-                        println!("  r6: 0x{:08x}", self.engine.cpu.reg(Reg::R6));
-                        println!("  sp: 0x{:08x}", self.engine.cpu.sp());
-                        println!("  lr: 0x{:08x}", self.engine.cpu.lr());
-                    } else if imm == 0x48 || imm == 72 {
-                        let sp = self.engine.cpu.sp();
-                        println!("=== BREAKPOINT 48: at 0x1e87aa (loading [sp, #0x78]) ===");
-                        println!("  sp: 0x{:08x}", sp);
-                        for offset in (0x50..=0x90).step_by(4) {
-                            let val = self.engine.mem.read_u32(GuestAddr::new(sp + offset)).unwrap_or(0);
-                            println!("  [sp+0x{:02x}] (0x{:08x}) = 0x{:08x}", offset, sp + offset, val);
-                        }
-                    } else {
-                        println!("=== STACK DUMP AT SP=0x{:08x} ===", sp);
-                        for i in 0..30 {
-                            let addr = GuestAddr::new(sp + i * 4);
-                            let val = self.engine.mem.read_u32(addr).unwrap_or(0);
-                            println!("  [sp+0x{:02x}] (0x{:08x}) = 0x{:08x}", i * 4, addr.as_u32(), val);
-                        }
+                    for i in 0..16 {
+                        let addr = GuestAddr::new(sp + i * 4);
+                        let val = self.engine.mem.read_u32(addr).unwrap_or(0);
+                        println!("  [sp+0x{:02x}] (0x{:08x}) = 0x{:08x}", i * 4, addr.as_u32(), val);
                     }
                     return Err(SessionError::Engine(walzer32_rt::EngineError::Trap(format!(
                         "Hit guest breakpoint imm={} at pc=0x{:08x} r0=0x{:08x} r1=0x{:08x} r2=0x{:08x} r3=0x{:08x} r4=0x{:08x} r5=0x{:08x} r6=0x{:08x} r7=0x{:08x} sp=0x{:08x} lr=0x{:08x}",
@@ -1187,10 +1572,13 @@ impl Walzer32Session {
         let mut fired = 0;
         while fired < 4 && self.audio.queued_count() > 0 && self.audio.available_frames() < 2048 {
             if self.audio.consume_next_buffer().is_some() {
+                self.audio.begin_callback();
                 let cb = self.audio.callback_fn;
                 let bq_itf = self.audio.stub_base.add(0x1200).as_u32();
                 let ctx = self.audio.callback_context.as_u32();
-                if self.call_native(cb, &[bq_itf, ctx]).is_err() {
+                let res = self.call_native(cb, &[bq_itf, ctx]);
+                self.audio.end_callback();
+                if res.is_err() {
                     break;
                 }
                 fired += 1;
@@ -1233,10 +1621,12 @@ impl Walzer32Session {
         let frames = self.audio.read_host_frames(out);
         if let Some(_completed) = self.audio.consume_next_buffer() {
             if self.audio.has_callback() {
+                self.audio.begin_callback();
                 let cb = self.audio.callback_fn;
                 let bq_itf = self.audio.stub_base.add(0x1200).as_u32();
                 let ctx = self.audio.callback_context.as_u32();
                 let _ = self.call_native(cb, &[bq_itf, ctx]);
+                self.audio.end_callback();
             }
         }
         frames
@@ -1660,12 +2050,55 @@ impl Walzer32Session {
         self.register_vfs_file("/system/build.prop", build_prop.into_bytes());
     }
 
-    /// Automatically detects if running inside a repackaged Android APK and loads bundled guest libraries
+    /// Loads a Guard Silence configuration (e.g. from silence/<package>) to neutralize
+    /// anticheat/protection SDKs (such as INCA GameGuard libstub.so) and override properties.
+    pub fn load_silence_config(&mut self, config: &str) {
+        self.bionic.properties.load_silence_config(config);
+        let build_prop = self.bionic.properties.to_build_prop();
+        self.register_vfs_file("/system/build.prop", build_prop.into_bytes());
+    }
+
+    /// Synchronizes the virtual 32-bit /proc/self/maps in VFS with loaded ELF libraries
+    pub fn sync_virtual_proc_maps(&mut self) {
+        let mut modules = Vec::new();
+        for (name, lib) in &self.loaded_libraries {
+            let base = lib.load_base.as_u32();
+            let end = base.saturating_add(lib.total_size as u32);
+            let path = format!("/data/app/{}/lib/arm/{}", self.jni.package_name, name);
+            modules.push((base, end, path));
+        }
+        let text_modules: Vec<(u32, u32, &str)> = modules
+            .iter()
+            .map(|(b, e, p)| (*b, *e, p.as_str()))
+            .collect();
+        let maps_text = self.bionic.vfs.generate_proc_maps(&text_modules);
+        self.register_vfs_file("/proc/self/maps", maps_text.into_bytes());
+    }
+
+    /// The module exposes the original APK beside the native runtime, inside
+    /// the package's own read-only lib directory. Never search other packages.
+    #[cfg(all(target_os = "android", feature = "systemless"))]
+    fn module_guest_path(&self) -> Result<String, SessionError> {
+        let host = std::path::Path::new(&self.jni.apk_path);
+        if !host.is_absolute() || !host.ends_with("base.apk") {
+            return Err(SessionError::ModuleGuest("missing host base.apk".into()));
+        }
+        let guest = host.with_file_name("lib/arm64/guest.apk");
+        let external = guest.try_exists().map_err(|e| SessionError::ModuleGuest(e.to_string()))?;
+        let path = if external { guest.as_path() } else { host };
+        log_i!("Walzer32 module: guest source {}", path.display());
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// Loads the ARM32 libraries of the selected application.
     pub fn ensure_bundled_apk_loaded(&mut self) -> Result<usize, SessionError> {
         if !self.loaded_libraries.is_empty() {
             return Ok(self.loaded_libraries.len());
         }
 
+        #[cfg(all(target_os = "android", feature = "systemless"))]
+        let apk_path = self.module_guest_path()?;
+        #[cfg(not(all(target_os = "android", feature = "systemless")))]
         let apk_path = match find_self_apk_path() {
             Some(p) => p,
             None => {
@@ -1674,25 +2107,19 @@ impl Walzer32Session {
             }
         };
 
-        log_i!("Walzer32: Auto-discovered own APK at: {}", apk_path);
-
-        let apk_bytes = match std::fs::read(&apk_path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                log_e!("Walzer32: Failed to read {}: {:?}", apk_path, e);
-                return Ok(0);
+        let apk_bytes = std::fs::read(&apk_path)
+            .map_err(|e| SessionError::ModuleGuest(format!("{apk_path}: {e}")))?;
+        let apk = ApkPackage::open(&apk_bytes)?;
+        #[cfg(all(target_os = "android", feature = "systemless"))]
+        {
+            let package = apk.manifest.as_ref().map(|m| m.package_name.as_str());
+            if package != Some(self.jni.package_name.as_str())
+                || (apk_path != self.jni.apk_path && !apk.is_arm32_only())
+            {
+                return Err(SessionError::ModuleGuest("package or ABI mismatch".into()));
             }
-        };
-
-        self.attach_apk(apk_bytes.clone());
-
-        let apk = match ApkPackage::open(&apk_bytes) {
-            Ok(a) => a,
-            Err(e) => {
-                log_e!("Walzer32: Failed to parse APK {}: {:?}", apk_path, e);
-                return Ok(0);
-            }
-        };
+            self.jni.apk_path = apk_path;
+        }
 
         let mut primary_lib = None;
         if let Ok(config_bytes) = apk.archive().read_file("assets/walzer32_config.prop") {
@@ -1709,6 +2136,7 @@ impl Walzer32Session {
         let arm32_libs = apk.arm32_libraries();
         if arm32_libs.is_empty() {
             log_i!("Walzer32: No 32-bit ARM libraries found in APK!");
+            self.attach_apk(apk_bytes);
             return Ok(0);
         }
 
@@ -1727,6 +2155,13 @@ impl Walzer32Session {
             }
         }
 
+        let expected = arm32_libs.len();
+        #[cfg(all(target_os = "android", feature = "systemless"))]
+        if extracted.len() != expected {
+            return Err(SessionError::ModuleGuest("incomplete ARM32 library extraction".into()));
+        }
+        drop(apk);
+        self.attach_apk(apk_bytes);
         let lib_names: Vec<String> = extracted.iter().map(|(n, _, _)| n.clone()).collect();
         let topo_order = topological_sort_libs(
             &lib_names,
@@ -1760,13 +2195,16 @@ impl Walzer32Session {
                 }
                 Err(e) => {
                     log_e!("Walzer32: Failed to load {}: {:?}", filename, e);
+                    #[cfg(all(target_os = "android", feature = "systemless"))]
+                    return Err(e);
                 }
             }
         }
 
         log_i!(
-            "Walzer32: Finished loading {} libraries. Total registered JNI methods: {}",
+            "Walzer32: Finished loading {}/{} libraries. Total registered JNI methods: {}",
             self.loaded_libraries.len(),
+            expected,
             self.jni_registry.method_count()
         );
 
@@ -1803,42 +2241,147 @@ pub fn find_self_apk_path() -> Option<String> {
 }
 
 
-// Global static session protected by Mutex for JNI C ABI entry points
-static GLOBAL_SESSION: Mutex<Option<Walzer32Session>> = Mutex::new(None);
+static NEXT_THREAD_NUM_ID: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static CURRENT_THREAD_ID: u64 = NEXT_THREAD_NUM_ID.fetch_add(1, Ordering::Relaxed);
+}
+
+fn current_thread_num_id() -> u64 {
+    CURRENT_THREAD_ID.with(|&id| id)
+}
+
+struct SessionSlot {
+    session: Option<Walzer32Session>,
+    owner_tid: Option<u64>,
+}
+
+// Global session state protected by (Mutex + Condvar) so external callers cannot spin,
+// same-thread re-entry fails fast instead of self-deadlocking, and Drop/reset/RegisterNatives
+// run outside the lock.
+static SESSION_STATE: Mutex<SessionSlot> = Mutex::new(SessionSlot {
+    session: None,
+    owner_tid: None,
+});
+static SESSION_CV: Condvar = Condvar::new();
+
+pub struct SessionGuard {
+    session: Option<Walzer32Session>,
+}
+
+impl Deref for SessionGuard {
+    type Target = Option<Walzer32Session>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl DerefMut for SessionGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.session
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let returned = self.session.take();
+        let mut slot = SESSION_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if returned.is_some() {
+            slot.session = returned;
+        }
+        slot.owner_tid = None;
+        SESSION_CV.notify_all();
+    }
+}
 
 fn create_default_session() -> Result<Walzer32Session, SessionError> {
-    // Default 128MB arena starting at 0x7000_0000
+    // The module waits for ART's JNI_OnLoad to provide the VM before loading guests.
+    #[cfg_attr(all(target_os = "android", feature = "systemless"), allow(unused_mut))]
     let mut session = Walzer32Session::new(GuestAddr::new(0x7000_0000), 0x800_0000)?;
-    let _ = session.ensure_bundled_apk_loaded();
+    #[cfg(not(all(target_os = "android", feature = "systemless")))]
+    if let Err(e) = session.ensure_bundled_apk_loaded() {
+        log_e!("Walzer32: APK initialization failed: {e}");
+    }
     session.sync_fast_channels();
     Ok(session)
 }
 
-pub fn get_or_init_session() -> Result<std::sync::MutexGuard<'static, Option<Walzer32Session>>, SessionError> {
-    let mut guard = GLOBAL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = Some(create_default_session()?);
+pub fn get_or_init_session() -> Result<SessionGuard, SessionError> {
+    let tid = current_thread_num_id();
+    let existing = {
+        let mut slot = SESSION_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.owner_tid == Some(tid) {
+            return Err(SessionError::ReentrantLock);
+        }
+        while slot.owner_tid.is_some() {
+            slot = SESSION_CV.wait(slot).unwrap_or_else(|e| e.into_inner());
+        }
+        slot.owner_tid = Some(tid);
+        slot.session.take()
+    };
+    let mut guard = SessionGuard { session: existing };
+    if guard.session.is_none() {
+        guard.session = Some(create_default_session()?);
     }
     Ok(guard)
 }
 
-/// Non-blocking attempt to acquire `GLOBAL_SESSION` (initializing it if currently `None`).
-/// Returns `None` immediately when DBT execution or another thread holds `GLOBAL_SESSION`.
-pub fn try_get_or_init_session(
-) -> Option<Result<std::sync::MutexGuard<'static, Option<Walzer32Session>>, SessionError>> {
-    let mut guard = GLOBAL_SESSION.try_lock().ok()?;
-    if guard.is_none() {
+/// Non-blocking attempt to acquire the session (initializing it if currently `None`).
+/// Returns `None` immediately when DBT execution or another thread holds the session.
+pub fn try_get_or_init_session() -> Option<Result<SessionGuard, SessionError>> {
+    let tid = current_thread_num_id();
+    let existing = {
+        let mut slot = SESSION_STATE.try_lock().ok()?;
+        if slot.owner_tid.is_some() {
+            return None;
+        }
+        slot.owner_tid = Some(tid);
+        slot.session.take()
+    };
+    let mut guard = SessionGuard { session: existing };
+    if guard.session.is_none() {
         match create_default_session() {
-            Ok(session) => *guard = Some(session),
+            Ok(session) => guard.session = Some(session),
             Err(e) => return Some(Err(e)),
         }
     }
     Some(Ok(guard))
 }
 
+/// Flushes compiled guest JNI registrations to host ART after releasing `SessionGuard`.
+pub fn finish_session_guard_with_host_registrations(mut guard: SessionGuard) {
+    let pending = guard
+        .as_mut()
+        .map(|s| s.take_pending_host_registrations());
+    drop(guard);
+    if let Some((env, loader, regs)) = pending {
+        if !regs.is_empty() {
+            let registered = apply_host_jni_registrations(env, loader, &regs);
+            if !registered.is_empty() {
+                if let Ok(mut g2) = get_or_init_session() {
+                    if let Some(s) = g2.as_mut() {
+                        s.registered_host_classes.extend(registered);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn reset_session() {
-    let mut guard = GLOBAL_SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
+    let tid = current_thread_num_id();
+    let dropped = {
+        let mut slot = SESSION_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.owner_tid == Some(tid) {
+            slot.session.take()
+        } else {
+            while slot.owner_tid.is_some() {
+                slot = SESSION_CV.wait(slot).unwrap_or_else(|e| e.into_inner());
+            }
+            slot.session.take()
+        }
+    };
+    drop(dropped);
     fast_channels().clear();
 }
 
@@ -1847,6 +2390,18 @@ impl Drop for Walzer32Session {
         if let Some(rt) = self.active_mt_runtime.take() {
             rt.join_all_workers();
         }
+        unsafe {
+            unregister_natives_and_release_loader_on_host_env(
+                self.host_java_vm,
+                self.host_jni_env,
+                self.host_class_loader,
+                &self.registered_host_classes,
+            );
+        }
+        self.host_class_loader = 0;
+        self.registered_host_classes.clear();
+        self.compiled_jni_thunks.clear();
+        self.jni_descriptors.clear();
         self.release_host_window();
     }
 }

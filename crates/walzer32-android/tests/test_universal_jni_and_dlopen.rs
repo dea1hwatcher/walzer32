@@ -113,6 +113,36 @@ fn build_minimal_arm32_plugin_so() -> Vec<u8> {
 }
 
 #[test]
+fn relocations_prefer_the_first_needed_provider_over_load_order() {
+    let mut session = Walzer32Session::new(GuestAddr::new(0x7000_0000), 0x0200_0000).unwrap();
+    let mut image = build_minimal_arm32_plugin_so();
+    let first = session.load_library_bytes("a.so", &image).unwrap();
+    let second = session.load_library_bytes("b.so", &image).unwrap();
+    assert_ne!(first.find_symbol("plugin_calc"), second.find_symbol("plugin_calc"));
+
+    // Turn the same fixture into an importer of plugin_calc, with b.so first
+    // in DT_NEEDED despite a.so having been loaded first.
+    let strings = b"\0plugin_calc\0b.so\0a.so\0";
+    image[0x300..0x300 + strings.len()].copy_from_slice(strings);
+    image[0x21c..0x220].copy_from_slice(&(strings.len() as u32).to_le_bytes());
+    image[0x414..0x41c].fill(0); // st_value, st_size
+    image[0x41e..0x420].fill(0); // SHN_UNDEF
+    let entries: [(u32, u32); 5] = [
+        (1, 13), (1, 18), (17, 0x600), (18, 8), (0, 0),
+    ];
+    for (i, (tag, value)) in entries.iter().enumerate() {
+        let off = 0x228 + i * 8;
+        image[off..off + 4].copy_from_slice(&tag.to_le_bytes());
+        image[off + 4..off + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    image[0x600..0x604].copy_from_slice(&0x700u32.to_le_bytes());
+    image[0x604..0x608].copy_from_slice(&0x102u32.to_le_bytes()); // sym 1, R_ARM_ABS32
+    let importer = session.load_library_bytes("importer.so", &image).unwrap();
+    let actual = session.engine.mem.read_u32(importer.load_base.add(0x700)).unwrap();
+    assert_eq!(actual, second.find_symbol("plugin_calc").unwrap().as_u32());
+}
+
+#[test]
 fn test_runtime_dlopen_vfs_and_dlsym_execution() {
     let mut session = Walzer32Session::new(GuestAddr::new(0x7000_0000), 0x0200_0000).unwrap();
     let plugin_elf = build_minimal_arm32_plugin_so();

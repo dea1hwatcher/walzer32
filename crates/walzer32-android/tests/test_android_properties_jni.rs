@@ -1,3 +1,7 @@
+#[path = "jni_mock/mod.rs"]
+mod jni_mock;
+
+use jni_mock::MockJniEnv;
 use walzer32_core::GuestAddr;
 use walzer32_android::session::Walzer32Session;
 use walzer32_android::jni_exports::{
@@ -15,7 +19,7 @@ fn test_android_session_properties_and_vfs_sync() {
     );
     assert_eq!(
         session.get_system_property("ro.build.version.sdk"),
-        Some("28".to_string())
+        Some("24".to_string())
     );
 
     // 2. Set custom property
@@ -35,17 +39,16 @@ fn test_android_session_properties_and_vfs_sync() {
 
 #[test]
 fn test_jni_native_set_system_property() {
-    let key = "persist.walzer32.mode";
-    let val = "performance";
+    let mock_jni = MockJniEnv::new();
+    let key = mock_jni.new_string("persist.walzer32.mode");
+    let val = mock_jni.new_string("performance");
 
     let res = unsafe {
         Java_com_walzer32_loader_Walzer32Engine_nativeSetSystemProperty(
+            mock_jni.env_ptr(),
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            key.as_ptr(),
-            key.len(),
-            val.as_ptr(),
-            val.len(),
+            key,
+            val,
         )
     };
     assert_eq!(res, 0);

@@ -1,3 +1,7 @@
+#[path = "jni_mock/mod.rs"]
+mod jni_mock;
+
+use jni_mock::MockJniEnv;
 use std::ptr;
 use walzer32_android::{
     get_or_init_session, reset_session,
@@ -41,69 +45,34 @@ fn test_session_telemetry_and_tombstone() {
 #[test]
 fn test_jni_telemetry_and_tombstone_exports() {
     reset_session();
-    // Initialize session
     drop(get_or_init_session().unwrap());
 
-    unsafe {
-        // 1. Query required buffer size for Telemetry HUD
-        let hud_len = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryHud(
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            0,
-        );
-        assert!(hud_len > 100);
+    let mock_jni = MockJniEnv::new();
+    let env = mock_jni.env_ptr();
 
-        // Fetch HUD string into buffer
-        let mut buf = vec![0u8; hud_len as usize + 16];
-        let written = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryHud(
+    unsafe {
+        // 1. Query Telemetry HUD String
+        let hud_jstr = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryHud(
+            env,
             ptr::null_mut(),
-            ptr::null_mut(),
-            buf.as_mut_ptr(),
-            buf.len(),
         );
-        assert_eq!(written, hud_len);
-        let hud_str = String::from_utf8_lossy(&buf[..written as usize]);
+        let hud_str = mock_jni.read_string(hud_jstr);
         assert!(hud_str.contains("WALZER32 DBT ENGINE TELEMETRY HUD"));
 
-        // 2. Query JSON Telemetry metrics
-        let json_len = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryJson(
+        // 2. Query JSON Telemetry metrics String
+        let json_jstr = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryJson(
+            env,
             ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            0,
         );
-        assert!(json_len > 50);
-
-        let mut json_buf = vec![0u8; json_len as usize + 16];
-        let json_written = Java_com_walzer32_loader_Walzer32Engine_nativeGetTelemetryJson(
-            ptr::null_mut(),
-            ptr::null_mut(),
-            json_buf.as_mut_ptr(),
-            json_buf.len(),
-        );
-        assert_eq!(json_written, json_len);
-        let json_str = String::from_utf8_lossy(&json_buf[..json_written as usize]);
+        let json_str = mock_jni.read_string(json_jstr);
         assert!(json_str.contains("\"cache_hit_rate\":"));
 
-        // 3. Query Tombstone crash report
-        let tomb_len = Java_com_walzer32_loader_Walzer32Engine_nativeGenerateTombstone(
+        // 3. Query Tombstone crash report String
+        let tomb_jstr = Java_com_walzer32_loader_Walzer32Engine_nativeGenerateTombstone(
+            env,
             ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            0,
         );
-        assert!(tomb_len > 200);
-
-        let mut tomb_buf = vec![0u8; tomb_len as usize + 16];
-        let tomb_written = Java_com_walzer32_loader_Walzer32Engine_nativeGenerateTombstone(
-            ptr::null_mut(),
-            ptr::null_mut(),
-            tomb_buf.as_mut_ptr(),
-            tomb_buf.len(),
-        );
-        assert_eq!(tomb_written, tomb_len);
-        let tomb_str = String::from_utf8_lossy(&tomb_buf[..tomb_written as usize]);
+        let tomb_str = mock_jni.read_string(tomb_jstr);
         assert!(tomb_str.contains("*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***"));
         assert!(tomb_str.contains("signal 5 (SIGTRAP)"));
     }
