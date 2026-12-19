@@ -44,6 +44,7 @@ mod os {
     pub const PROT_WRITE: i32 = 2;
     pub const MAP_PRIVATE: i32 = 0x02;
     pub const MAP_ANONYMOUS: i32 = 0x20;
+    pub const MADV_DONTNEED: i32 = 4;
 
     unsafe extern "C" {
         pub fn mmap(
@@ -56,6 +57,7 @@ mod os {
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, length: usize) -> i32;
         pub fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        pub fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
     }
 }
 
@@ -202,6 +204,7 @@ impl ArenaMemory {
 
         let start_pfn = (page_start >> 12) as u32;
         let end_pfn = (page_end >> 12) as u32;
+        let mut reapply_prots = Vec::new();
         for pfn in start_pfn..=end_pfn {
             let p = pfn as usize;
             if p < TOTAL_PAGES {
@@ -210,8 +213,15 @@ impl ArenaMemory {
                 if (self.committed_bitmap[word] & mask) == 0 {
                     self.committed_bitmap[word] |= mask;
                     self.committed_count += 1;
+                } else if let Some(&prot) = self.page_protections.get(&pfn) {
+                    if prot != ((PROT_READ | PROT_WRITE) as u8) {
+                        reapply_prots.push((pfn, prot as u32));
+                    }
                 }
             }
+        }
+        for (pfn, prot) in reapply_prots {
+            let _ = self.mprotect(GuestAddr::new(pfn << 12), PAGE_SIZE, prot);
         }
         Ok(())
     }
@@ -322,6 +332,7 @@ impl ArenaMemory {
         #[cfg(unix)]
         unsafe {
             let target_ptr = self.base_ptr.add(page_start);
+            let _ = os::madvise(target_ptr as *mut _, decommit_len, os::MADV_DONTNEED);
             let _ = os::mprotect(target_ptr as *mut _, decommit_len, os::PROT_NONE);
         }
 
@@ -356,6 +367,9 @@ impl ArenaMemory {
         expected: u32,
         new: u32,
     ) -> Result<u32, MemoryError> {
+        if (addr.as_u32() & 3) != 0 {
+            return Err(MemoryError::Misaligned { addr, align: 4 });
+        }
         self.check_committed(addr, 4)?;
         unsafe {
             let atomic_ptr = self.base_ptr.add(addr.as_u32() as usize) as *const std::sync::atomic::AtomicU32;
@@ -366,7 +380,10 @@ impl ArenaMemory {
                 std::sync::atomic::Ordering::SeqCst,
             );
             match res {
-                Ok(prev) => Ok(prev),
+                Ok(prev) => {
+                    crate::GlobalExclusiveMonitor::global().clear_all(addr.as_u32());
+                    Ok(prev)
+                }
                 Err(actual) => Ok(actual),
             }
         }
@@ -499,6 +516,10 @@ impl Memory for ArenaMemory {
         ArenaMemory::commit_range(self, addr, len)
     }
 
+    fn decommit_range(&mut self, addr: GuestAddr, len: usize) -> Result<(), MemoryError> {
+        ArenaMemory::decommit_range(self, addr, len)
+    }
+
     fn get_protection(&self, addr: GuestAddr) -> u32 {
         self.get_protection(addr)
     }
@@ -522,12 +543,17 @@ impl Memory for ArenaMemory {
 #[derive(Clone)]
 pub struct SharedArenaMemory {
     inner: Arc<RwLock<ArenaMemory>>,
+    // The entire reservation is stable until the last Arc is dropped. Only
+    // page commitments and protections change under the arena lock.
+    base: usize,
 }
 
 impl SharedArenaMemory {
     pub fn new() -> Result<Self, MemoryError> {
+        let arena = ArenaMemory::new()?;
         Ok(Self {
-            inner: Arc::new(RwLock::new(ArenaMemory::new()?)),
+            base: arena.base_ptr as usize,
+            inner: Arc::new(RwLock::new(arena)),
         })
     }
 
@@ -544,7 +570,7 @@ impl SharedArenaMemory {
     }
 
     pub fn base_ptr(&self) -> *mut u8 {
-        self.inner.read().unwrap().base_ptr
+        self.base as *mut u8
     }
 }
 
@@ -590,7 +616,7 @@ impl Memory for SharedArenaMemory {
     }
 
     fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.inner.read().unwrap().base_ptr
+        self.base_ptr()
     }
 
     fn atomic_cmpxchg_u32(&mut self, addr: GuestAddr, expected: u32, new: u32) -> Result<u32, MemoryError> {
@@ -599,6 +625,10 @@ impl Memory for SharedArenaMemory {
 
     fn commit_range(&mut self, addr: GuestAddr, len: usize) -> Result<(), MemoryError> {
         self.inner.write().unwrap().commit_range(addr, len)
+    }
+
+    fn decommit_range(&mut self, addr: GuestAddr, len: usize) -> Result<(), MemoryError> {
+        self.inner.write().unwrap().decommit_range(addr, len)
     }
 }
 
@@ -636,6 +666,20 @@ mod tests {
     }
 
     #[test]
+    fn shared_arena_base_survives_page_changes_and_owner_drop() {
+        let owner = SharedArenaMemory::new().unwrap();
+        let mut other = owner.clone();
+        let base = owner.base_ptr();
+        let addr = GuestAddr::new(0x2000);
+        owner.commit_range(addr, PAGE_SIZE).unwrap();
+        drop(owner);
+        assert_eq!(other.as_mut_ptr(), base);
+        other.decommit_range(addr, PAGE_SIZE).unwrap();
+        assert_eq!(other.as_mut_ptr(), base);
+        assert!(other.read_u32(addr).is_err());
+    }
+
+    #[test]
     fn test_shared_arena_memory_concurrent() {
         let shared = SharedArenaMemory::new().unwrap();
         let target = GuestAddr::new(0x3000_0000);
@@ -648,5 +692,24 @@ mod tests {
         handle.join().unwrap();
 
         assert_eq!(shared.read_u32(target).unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn test_arena_cas_misaligned_rejected_and_trait_decommit() {
+        let mut arena = ArenaMemory::new().unwrap();
+        let aligned = GuestAddr::new(0x2100_0000);
+        Memory::commit_range(&mut arena, aligned, 4096).unwrap();
+
+        let err = arena.cas_u32(GuestAddr::new(0x2100_0002), 0, 1).unwrap_err();
+        assert_eq!(
+            err,
+            MemoryError::Misaligned {
+                addr: GuestAddr::new(0x2100_0002),
+                align: 4
+            }
+        );
+
+        Memory::decommit_range(&mut arena, aligned, 4096).unwrap();
+        assert!(!arena.is_page_committed(0x2100_0000 >> 12));
     }
 }

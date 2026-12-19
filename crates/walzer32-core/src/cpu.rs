@@ -41,6 +41,7 @@ pub const OFFSET_VFP: usize = 72;    // 72 (8-byte aligned)
 pub const OFFSET_TLS: usize = 72 + 32 * 8; // 328
 pub const OFFSET_EXCLUSIVE: usize = 332;   // 332
 pub const OFFSET_THREAD_ID: usize = 336;   // 336
+pub const OFFSET_EXCLUSIVE_VAL: usize = 340; // 340
 pub const CPU_STATE_SIZE: usize = 344;     // 344 bytes (8-byte aligned)
 
 /// Complete state of the ARM32 Guest CPU
@@ -62,7 +63,8 @@ pub struct CpuState {
     pub exclusive_addr: u32,
     /// Logical guest thread ID for exclusive monitor tracking
     pub thread_id: u32,
-    pub _pad: u32,
+    /// Value loaded by LDREX, used for atomic CAS during STREX against ordinary stores
+    pub exclusive_val: u32,
 }
 
 impl Default for CpuState {
@@ -75,7 +77,7 @@ impl Default for CpuState {
             tls_ptr: 0,
             exclusive_addr: 0xFFFF_FFFF,
             thread_id: 0,
-            _pad: 0,
+            exclusive_val: 0,
         }
     }
 }

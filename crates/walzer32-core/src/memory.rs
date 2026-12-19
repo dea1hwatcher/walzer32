@@ -49,6 +49,11 @@ pub trait Memory {
         Ok(())
     }
 
+    /// Decommits virtual pages in memory for the given guest range (default is no-op)
+    fn decommit_range(&mut self, _addr: GuestAddr, _len: usize) -> Result<(), MemoryError> {
+        Ok(())
+    }
+
     /// Queries the protection flags for a given guest address
     fn get_protection(&self, _addr: GuestAddr) -> u32 {
         PROT_READ | PROT_WRITE | PROT_EXEC
@@ -210,6 +215,35 @@ impl Memory for FlatMemory {
     fn as_mut_ptr(&mut self) -> *mut u8 {
         ((self.data.as_mut_ptr() as usize).wrapping_sub(self.base.as_u32() as usize)) as *mut u8
     }
+
+    fn atomic_cmpxchg_u32(&mut self, addr: GuestAddr, expected: u32, new: u32) -> Result<u32, MemoryError> {
+        let off = self.check_access(addr, 4, true)?;
+        if (addr.as_u32() & 3) == 0 {
+            unsafe {
+                let atomic_ptr = self.data.as_mut_ptr().add(off) as *const std::sync::atomic::AtomicU32;
+                let res = (*atomic_ptr).compare_exchange(
+                    expected,
+                    new,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                match res {
+                    Ok(prev) => {
+                        crate::GlobalExclusiveMonitor::global().clear_all(addr.as_u32());
+                        Ok(prev)
+                    }
+                    Err(actual) => Ok(actual),
+                }
+            }
+        } else {
+            let cur = LittleEndian::read_u32(&self.data[off..off + 4]);
+            if cur == expected {
+                LittleEndian::write_u32(&mut self.data[off..off + 4], new);
+                crate::GlobalExclusiveMonitor::global().clear_all(addr.as_u32());
+            }
+            Ok(cur)
+        }
+    }
 }
 
 /// Thread-safe shared guest memory for concurrent DBT execution
@@ -286,11 +320,6 @@ impl Memory for SharedMemory {
     }
 
     fn atomic_cmpxchg_u32(&mut self, addr: GuestAddr, expected: u32, new: u32) -> Result<u32, MemoryError> {
-        let mut guard = self.inner.write().unwrap();
-        let cur = guard.read_u32(addr)?;
-        if cur == expected {
-            guard.write_u32(addr, new)?;
-        }
-        Ok(cur)
+        self.inner.write().unwrap().atomic_cmpxchg_u32(addr, expected, new)
     }
 }
