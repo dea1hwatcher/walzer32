@@ -296,14 +296,35 @@ impl Interpreter {
                 cpu.set_pc(next_pc);
                 Ok(StepResult::Continue)
             }
-            Op::Branch { link, target, .. } => {
+            Op::Branch { link, exchange, target } => {
+                let mut target_thumb = is_thumb;
                 let target_addr = match target {
                     BranchTarget::Imm(offset) => {
-                        // Offset is relative to PC + 8 in ARM, PC + 4 in Thumb
-                        let pc_base = if is_thumb { 4 } else { 8 };
-                        pc.add(pc_base).offset(offset)
+                        if exchange {
+                            if is_thumb {
+                                // BLX immediate from Thumb to ARM: base is Align(PC, 4), target is ARM.
+                                let pc_base = (pc.as_u32().wrapping_add(4)) & !3;
+                                let addr = ((pc_base as i32).wrapping_add(offset) as u32) & !3;
+                                target_thumb = false;
+                                GuestAddr::new(addr)
+                            } else {
+                                // BLX immediate from ARM to Thumb: base is PC + 8, target is Thumb.
+                                let pc_base = pc.as_u32().wrapping_add(8);
+                                let addr = ((pc_base as i32).wrapping_add(offset) as u32) | 1;
+                                target_thumb = true;
+                                GuestAddr::new(addr & !1)
+                            }
+                        } else {
+                            // Offset is relative to PC + 8 in ARM, PC + 4 in Thumb
+                            let pc_base = if is_thumb { 4 } else { 8 };
+                            pc.add(pc_base).offset(offset)
+                        }
                     }
-                    BranchTarget::Reg(r) => GuestAddr::new(cpu.reg(r)),
+                    BranchTarget::Reg(r) => {
+                        let raw = cpu.reg(r);
+                        target_thumb = (raw & 1) != 0;
+                        GuestAddr::new(raw & !1)
+                    }
                 };
 
                 if link {
@@ -316,6 +337,7 @@ impl Interpreter {
                     cpu.set_lr(ret_addr);
                 }
 
+                cpu.set_thumb(target_thumb);
                 cpu.set_pc(target_addr);
                 Ok(StepResult::Branch { target: target_addr })
             }
@@ -463,11 +485,18 @@ impl Interpreter {
                 }
 
                 if writeback {
-                    let final_base = match mode {
-                        BlockAddrMode::Ia | BlockAddrMode::Ib => base.wrapping_add(total_bytes),
-                        BlockAddrMode::Da | BlockAddrMode::Db => base.wrapping_sub(total_bytes),
-                    };
-                    cpu.set_reg(rn, final_base);
+                    // Thumb-16 LDM always writes back, but when the base register is
+                    // itself in the register list the loaded value wins (compilers rely
+                    // on this, e.g. `ldm r3, {r0, r1, r3}`). The A64 emitter follows the
+                    // same rule.
+                    let base_in_load_list = is_load && (reg_list & (1 << rn.index())) != 0;
+                    if !base_in_load_list {
+                        let final_base = match mode {
+                            BlockAddrMode::Ia | BlockAddrMode::Ib => base.wrapping_add(total_bytes),
+                            BlockAddrMode::Da | BlockAddrMode::Db => base.wrapping_sub(total_bytes),
+                        };
+                        cpu.set_reg(rn, final_base);
+                    }
                 }
 
                 if pc_loaded {
@@ -1635,7 +1664,15 @@ impl Interpreter {
                 rn,
                 offset,
             } => {
-                let addr = GuestAddr::new(cpu.reg(rn).wrapping_add(offset as u32));
+                // Architectural PC value for PC-relative addressing (+8 ARM / (+4 & ~3) Thumb).
+                let base = if rn == Reg::PC {
+                    let pc_off = if is_thumb { 4 } else { 8 };
+                    let v = pc.as_u32().wrapping_add(pc_off);
+                    if is_thumb { v & !3 } else { v }
+                } else {
+                    cpu.reg(rn)
+                };
+                let addr = GuestAddr::new(base.wrapping_add(offset as u32));
                 if is_load {
                     match (size, vfp_reg) {
                         (VfpSize::F32, VfpReg::S(idx)) => {
@@ -1673,7 +1710,13 @@ impl Interpreter {
                 start_reg,
                 count,
             } => {
-                let base = cpu.reg(rn);
+                let base = if rn == Reg::PC {
+                    let pc_off = if is_thumb { 4 } else { 8 };
+                    let v = pc.as_u32().wrapping_add(pc_off);
+                    if is_thumb { v & !3 } else { v }
+                } else {
+                    cpu.reg(rn)
+                };
                 let elem_size: u32 = if is_double { 8 } else { 4 };
                 let total_bytes = (count as u32) * elem_size;
 
@@ -3967,5 +4010,77 @@ mod tests {
         Interpreter::step(&mut cpu, &mut mem).unwrap(); // NOP
         Interpreter::step(&mut cpu, &mut mem).unwrap(); // ADD r0, pc
         assert_eq!(cpu.reg(Reg::R0), 0x300E);
+    }
+
+    #[test]
+    fn test_interp_thumb_ldm_base_in_list_keeps_loaded_value() {
+        let mut cpu = CpuState::new();
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x2000);
+
+        // 0x1000: LDM r3, {r0, r1, r3} (0xCB0B). Thumb-16 LDM writes back the base
+        // register, but when the base is itself in the list the loaded value wins.
+        // Compilers emit this pattern (e.g. libvorbis `_bisect_forward_serialno`).
+        mem.write_u16(GuestAddr::new(0x1000), 0xCB0B).unwrap();
+        mem.write_u32(GuestAddr::new(0x2000), 0xAAAA_1111).unwrap();
+        mem.write_u32(GuestAddr::new(0x2004), 0xBBBB_2222).unwrap();
+        mem.write_u32(GuestAddr::new(0x2008), 0xCCCC_3333).unwrap();
+        cpu.set_thumb(true);
+        cpu.set_pc(GuestAddr::new(0x1000));
+        cpu.set_reg(Reg::R3, 0x2000);
+
+        Interpreter::step(&mut cpu, &mut mem).unwrap();
+
+        assert_eq!(cpu.reg(Reg::R0), 0xAAAA_1111);
+        assert_eq!(cpu.reg(Reg::R1), 0xBBBB_2222);
+        assert_eq!(cpu.reg(Reg::R3), 0xCCCC_3333);
+        assert_eq!(cpu.pc(), GuestAddr::new(0x1002));
+    }
+
+    #[test]
+    fn test_interp_thumb_pc_relative_vfp_load() {
+        let mut cpu = CpuState::new();
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x2000);
+
+        // 0x1000: VLDR s19, [pc, #16] (Thumb-2: hw1=0xEDDF, hw2=0x9A04)
+        // Architectural base = Align(0x1000 + 4, 4) = 0x1004, address = 0x1014.
+        mem.write_u16(GuestAddr::new(0x1000), 0xEDDF).unwrap();
+        mem.write_u16(GuestAddr::new(0x1002), 0x9A04).unwrap();
+        mem.write_u32(GuestAddr::new(0x1014), 0x3FC0_0000).unwrap(); // 1.5f
+        cpu.set_thumb(true);
+        cpu.set_pc(GuestAddr::new(0x1000));
+
+        Interpreter::step(&mut cpu, &mut mem).unwrap();
+
+        assert_eq!(cpu.s_reg(19), 1.5);
+        assert_eq!(cpu.pc(), GuestAddr::new(0x1004));
+    }
+
+    #[test]
+    fn test_interp_thumb_blx_immediate_switches_to_arm() {
+        let mut cpu = CpuState::new();
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x2000);
+
+        // 0x1000: BLX #16 (Thumb-2: hw1=0xF000, hw2=0xE808)
+        mem.write_u16(GuestAddr::new(0x1000), 0xF000).unwrap();
+        mem.write_u16(GuestAddr::new(0x1002), 0xE808).unwrap();
+        let (inst, _) = walzer32_decoder::ThumbDecoder::decode(0xF000, Some(0xE808));
+        let offset = match inst.op {
+            Op::Branch {
+                link: true,
+                exchange: true,
+                target: BranchTarget::Imm(off),
+            } => off,
+            ref other => panic!("unexpected decode: {other:?}"),
+        };
+        let expected = (((0x1000u32 + 4) & !3) as i32).wrapping_add(offset) as u32;
+
+        cpu.set_thumb(true);
+        cpu.set_pc(GuestAddr::new(0x1000));
+
+        Interpreter::step(&mut cpu, &mut mem).unwrap();
+
+        assert!(!cpu.is_thumb(), "BLX immediate from Thumb must switch to ARM state");
+        assert_eq!(cpu.pc(), GuestAddr::new(expected & !1));
+        assert_eq!(cpu.lr(), 0x1004 | 1);
     }
 }

@@ -46,6 +46,19 @@ pub fn dispatch_bridge_svc<M: Memory>(
     hw_buffer: &mut Option<&mut HardwareBufferBridge>,
     vulkan: &mut Option<&mut VulkanBridge>,
 ) -> Result<(), EngineError> {
+    // qsort/bsearch need to invoke the guest comparator callback synchronously.
+    if (imm & 0xFF0000) == crate::bionic::BIONIC_SVC_MAGIC {
+        let id = imm & 0xFFFF;
+        if id == crate::bionic::BionicFuncId::Qsort as u32
+            || id == crate::bionic::BionicFuncId::Bsearch as u32
+        {
+            if handle_guest_comparator_call(
+                id, engine, bionic, jni, gles, audio, asset, hw_buffer, vulkan,
+            )? {
+                return Ok(());
+            }
+        }
+    }
     if bionic.handle_svc(imm, &mut engine.cpu, &mut engine.mem)? {
         engine.sync_signal_state(&bionic.signal_state);
         return Ok(());
@@ -79,6 +92,207 @@ pub fn dispatch_bridge_svc<M: Memory>(
         }
     }
     Ok(())
+}
+
+/// Runs a guest callback with the given args from `saved_cpu` and returns R0.
+/// The engine CPU state is left at the callback's return state; callers are
+/// expected to restore `saved_cpu` afterwards.
+fn call_guest_callback<M: Memory>(
+    engine: &mut DbtEngine<M>,
+    bionic: &mut BionicBridge,
+    jni: &mut JniBridge,
+    gles: &mut Option<&mut GlesBridge>,
+    audio: &mut Option<&mut AudioBridge>,
+    asset: &mut Option<&mut AssetBridge>,
+    hw_buffer: &mut Option<&mut HardwareBufferBridge>,
+    vulkan: &mut Option<&mut VulkanBridge>,
+    saved_cpu: &walzer32_core::CpuState,
+    func_addr: u32,
+    args: &[u32],
+) -> Result<u32, EngineError> {
+    engine.cpu = saved_cpu.clone();
+    if !args.is_empty() {
+        engine.cpu.set_reg(Reg::R0, args[0]);
+    }
+    if args.len() > 1 {
+        engine.cpu.set_reg(Reg::R1, args[1]);
+    }
+    if args.len() > 2 {
+        engine.cpu.set_reg(Reg::R2, args[2]);
+    }
+    if args.len() > 3 {
+        engine.cpu.set_reg(Reg::R3, args[3]);
+    }
+    engine.cpu.set_lr(SENTINEL_RETURN_ADDR);
+    engine.cpu.set_thumb((func_addr & 1) != 0);
+    engine.cpu.set_pc(GuestAddr::new(func_addr & !1));
+
+    let mut steps: u64 = 0;
+    while (engine.cpu.pc().as_u32() & !1) != (SENTINEL_RETURN_ADDR & !1) {
+        steps += 1;
+        if steps > 50_000_000 {
+            return Err(EngineError::Trap(
+                "guest callback exceeded execution limit".into(),
+            ));
+        }
+        match engine.step()? {
+            EngineStepResult::Syscall(_) => {
+                if let Some(imm) = engine.last_svc_imm() {
+                    dispatch_bridge_svc(
+                        imm, engine, bionic, jni, gles, audio, asset, hw_buffer, vulkan,
+                    )?;
+                }
+            }
+            EngineStepResult::Halted { .. } => break,
+            EngineStepResult::Continue | EngineStepResult::Breakpoint { .. } => {}
+        }
+    }
+    Ok(engine.cpu.reg(Reg::R0))
+}
+
+/// Handles qsort/bsearch with a real guest comparator. Returns Ok(false) when
+/// there is no comparator (compar == 0) so the bridge's fallback can run.
+#[allow(clippy::too_many_arguments)]
+fn handle_guest_comparator_call<M: Memory>(
+    id: u32,
+    engine: &mut DbtEngine<M>,
+    bionic: &mut BionicBridge,
+    jni: &mut JniBridge,
+    gles: &mut Option<&mut GlesBridge>,
+    audio: &mut Option<&mut AudioBridge>,
+    asset: &mut Option<&mut AssetBridge>,
+    hw_buffer: &mut Option<&mut HardwareBufferBridge>,
+    vulkan: &mut Option<&mut VulkanBridge>,
+) -> Result<bool, EngineError> {
+    use crate::bionic::BionicFuncId;
+    let saved = engine.cpu.clone();
+    if id == BionicFuncId::Qsort as u32 {
+        let base = saved.reg(Reg::R0);
+        let nmemb = saved.reg(Reg::R1) as usize;
+        let size = saved.reg(Reg::R2) as usize;
+        let compar = saved.reg(Reg::R3);
+        if compar == 0 {
+            return Ok(false);
+        }
+        if base == 0 || nmemb > 1 && size == 0 {
+            engine.cpu.set_reg(Reg::R0, 0);
+            return Ok(true);
+        }
+        if nmemb > 1 {
+            let mut elems: Vec<Vec<u8>> = Vec::with_capacity(nmemb);
+            for i in 0..nmemb {
+                let mut buf = vec![0u8; size];
+                engine
+                    .mem
+                    .read_bytes(GuestAddr::new(base.wrapping_add((i * size) as u32)), &mut buf)?;
+                elems.push(buf);
+            }
+            // Scratch area for comparator operands (2 elements).
+            let scratch = bionic.alloc_guest_memory((size * 2) as u32, 8, &mut engine.mem);
+            if scratch.as_u32() == 0 {
+                return Ok(false);
+            }
+            let scratch_a = scratch.as_u32();
+            let scratch_b = scratch_a.wrapping_add(size as u32);
+
+            // Bottom-up merge sort to keep comparator call count at O(n log n).
+            let mut src: Vec<Vec<u8>> = elems;
+            let mut dst: Vec<Vec<u8>> = vec![Vec::new(); nmemb];
+            let mut width = 1usize;
+            let cmp = |a: &[u8], b: &[u8], engine: &mut DbtEngine<M>, bionic: &mut BionicBridge, jni: &mut JniBridge, gles: &mut Option<&mut GlesBridge>, audio: &mut Option<&mut AudioBridge>, asset: &mut Option<&mut AssetBridge>, hw_buffer: &mut Option<&mut HardwareBufferBridge>, vulkan: &mut Option<&mut VulkanBridge>| -> Result<i32, EngineError> {
+                engine.mem.write_bytes(GuestAddr::new(scratch_a), a)?;
+                engine.mem.write_bytes(GuestAddr::new(scratch_b), b)?;
+                let r = call_guest_callback(
+                    engine, bionic, jni, gles, audio, asset, hw_buffer, vulkan, &saved, compar,
+                    &[scratch_a, scratch_b],
+                )?;
+                Ok(r as i32)
+            };
+            while width < nmemb {
+                let mut i = 0usize;
+                while i < nmemb {
+                    let mid = (i + width).min(nmemb);
+                    let end = (i + 2 * width).min(nmemb);
+                    let (mut l, mut r, mut k) = (i, mid, i);
+                    while l < mid && r < end {
+                        let c = cmp(&src[l], &src[r], engine, bionic, jni, gles, audio, asset, hw_buffer, vulkan)?;
+                        if c <= 0 {
+                            dst[k] = std::mem::take(&mut src[l]);
+                            l += 1;
+                        } else {
+                            dst[k] = std::mem::take(&mut src[r]);
+                            r += 1;
+                        }
+                        k += 1;
+                    }
+                    while l < mid {
+                        dst[k] = std::mem::take(&mut src[l]);
+                        l += 1;
+                        k += 1;
+                    }
+                    while r < end {
+                        dst[k] = std::mem::take(&mut src[r]);
+                        r += 1;
+                        k += 1;
+                    }
+                    i += 2 * width;
+                }
+                std::mem::swap(&mut src, &mut dst);
+                width *= 2;
+            }
+            for (i, e) in src.iter().enumerate() {
+                engine
+                    .mem
+                    .write_bytes(GuestAddr::new(base.wrapping_add((i * size) as u32)), e)?;
+            }
+            bionic.free_guest_memory(scratch.as_u32());
+        }
+        engine.cpu = saved;
+        engine.cpu.set_reg(Reg::R0, 0);
+        return Ok(true);
+    }
+
+    // bsearch(key, base, nmemb, size, compar)
+    let key_ptr = saved.reg(Reg::R0);
+    let base = saved.reg(Reg::R1);
+    let nmemb = saved.reg(Reg::R2) as usize;
+    let size = saved.reg(Reg::R3) as usize;
+    let compar = {
+        let mut b = [0u8; 4];
+        engine
+            .mem
+            .read_bytes(GuestAddr::new(saved.sp()), &mut b)
+            .ok()
+            .map(|_| u32::from_le_bytes(b))
+            .unwrap_or(0)
+    };
+    if compar == 0 {
+        return Ok(false);
+    }
+    let mut result = 0u32;
+    if key_ptr != 0 && base != 0 && nmemb > 0 && size > 0 {
+        let mut lo = 0usize;
+        let mut hi = nmemb;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let elem = base.wrapping_add((mid * size) as u32);
+            let r = call_guest_callback(
+                engine, bionic, jni, gles, audio, asset, hw_buffer, vulkan, &saved, compar,
+                &[key_ptr, elem],
+            )? as i32;
+            if r == 0 {
+                result = elem;
+                break;
+            } else if r < 0 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+    }
+    engine.cpu = saved;
+    engine.cpu.set_reg(Reg::R0, result);
+    Ok(true)
 }
 
 /// Invokes a 32-bit guest function with optional GLES, Audio, Asset, and HardwareBuffer passthrough support
