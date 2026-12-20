@@ -150,19 +150,132 @@ fn call_guest_callback<M: Memory>(
     Ok(engine.cpu.reg(Reg::R0))
 }
 
+/// Hook used by the shared qsort/bsearch implementation to allocate comparator
+/// operand memory and run the guest comparator. Single-threaded and
+/// multi-threaded SVC dispatchers provide their own implementations.
+trait GuestCallbackRunner {
+    fn alloc_scratch<M: Memory>(&mut self, engine: &mut DbtEngine<M>, size: u32) -> u32;
+    fn free_scratch<M: Memory>(&mut self, engine: &mut DbtEngine<M>, ptr: u32);
+    fn call_comparator<M: Memory>(
+        &mut self,
+        engine: &mut DbtEngine<M>,
+        saved: &walzer32_core::CpuState,
+        compar: u32,
+        a: u32,
+        b: u32,
+    ) -> Result<i32, EngineError>;
+}
+
+struct SingleThreadedRunner<'a> {
+    bionic: &'a mut BionicBridge,
+    jni: &'a mut JniBridge,
+    gles: Option<&'a mut GlesBridge>,
+    audio: Option<&'a mut AudioBridge>,
+    asset: Option<&'a mut AssetBridge>,
+    hw_buffer: Option<&'a mut HardwareBufferBridge>,
+    vulkan: Option<&'a mut VulkanBridge>,
+}
+
+impl GuestCallbackRunner for SingleThreadedRunner<'_> {
+    fn alloc_scratch<M: Memory>(&mut self, engine: &mut DbtEngine<M>, size: u32) -> u32 {
+        self.bionic
+            .alloc_guest_memory(size, 8, &mut engine.mem)
+            .as_u32()
+    }
+
+    fn free_scratch<M: Memory>(&mut self, _engine: &mut DbtEngine<M>, ptr: u32) {
+        self.bionic.free_guest_memory(ptr);
+    }
+
+    fn call_comparator<M: Memory>(
+        &mut self,
+        engine: &mut DbtEngine<M>,
+        saved: &walzer32_core::CpuState,
+        compar: u32,
+        a: u32,
+        b: u32,
+    ) -> Result<i32, EngineError> {
+        let r = call_guest_callback(
+            engine,
+            self.bionic,
+            self.jni,
+            &mut self.gles,
+            &mut self.audio,
+            &mut self.asset,
+            &mut self.hw_buffer,
+            &mut self.vulkan,
+            saved,
+            compar,
+            &[a, b],
+        )?;
+        Ok(r as i32)
+    }
+}
+
+struct MtRunner<'a> {
+    runtime: &'a SharedGuestRuntime,
+    tid: u32,
+}
+
+impl GuestCallbackRunner for MtRunner<'_> {
+    fn alloc_scratch<M: Memory>(&mut self, engine: &mut DbtEngine<M>, size: u32) -> u32 {
+        let mut bionic = self.runtime.bionic.lock().unwrap();
+        bionic
+            .alloc_guest_memory(size, 8, &mut engine.mem)
+            .as_u32()
+    }
+
+    fn free_scratch<M: Memory>(&mut self, _engine: &mut DbtEngine<M>, ptr: u32) {
+        let mut bionic = self.runtime.bionic.lock().unwrap();
+        bionic.free_guest_memory(ptr);
+    }
+
+    fn call_comparator<M: Memory>(
+        &mut self,
+        engine: &mut DbtEngine<M>,
+        saved: &walzer32_core::CpuState,
+        compar: u32,
+        a: u32,
+        b: u32,
+    ) -> Result<i32, EngineError> {
+        engine.cpu = saved.clone();
+        engine.cpu.set_reg(Reg::R0, a);
+        engine.cpu.set_reg(Reg::R1, b);
+        engine.cpu.set_lr(SENTINEL_RETURN_ADDR);
+        engine.cpu.set_thumb((compar & 1) != 0);
+        engine.cpu.set_pc(GuestAddr::new(compar & !1));
+
+        let mut steps: u64 = 0;
+        while (engine.cpu.pc().as_u32() & !1) != (SENTINEL_RETURN_ADDR & !1) {
+            steps += 1;
+            if steps > 50_000_000 {
+                return Err(EngineError::Trap(
+                    "guest callback exceeded execution limit".into(),
+                ));
+            }
+            match engine.step()? {
+                EngineStepResult::Syscall(_) => {
+                    if let Some(imm) = engine.last_svc_imm() {
+                        // Comparators are pure leaf functions: any SVCs they make
+                        // are handled here, and blocking ops/thread spawns do not
+                        // occur.
+                        let _ = dispatch_svc_mt(imm, self.tid, engine, self.runtime)?;
+                    }
+                }
+                EngineStepResult::Halted { .. } => break,
+                EngineStepResult::Continue | EngineStepResult::Breakpoint { .. } => {}
+            }
+        }
+        Ok(engine.cpu.reg(Reg::R0) as i32)
+    }
+}
+
 /// Handles qsort/bsearch with a real guest comparator. Returns Ok(false) when
 /// there is no comparator (compar == 0) so the bridge's fallback can run.
-#[allow(clippy::too_many_arguments)]
-fn handle_guest_comparator_call<M: Memory>(
+fn handle_guest_comparator_call_with<M: Memory, R: GuestCallbackRunner>(
     id: u32,
     engine: &mut DbtEngine<M>,
-    bionic: &mut BionicBridge,
-    jni: &mut JniBridge,
-    gles: &mut Option<&mut GlesBridge>,
-    audio: &mut Option<&mut AudioBridge>,
-    asset: &mut Option<&mut AssetBridge>,
-    hw_buffer: &mut Option<&mut HardwareBufferBridge>,
-    vulkan: &mut Option<&mut VulkanBridge>,
+    runner: &mut R,
 ) -> Result<bool, EngineError> {
     use crate::bionic::BionicFuncId;
     let saved = engine.cpu.clone();
@@ -188,26 +301,17 @@ fn handle_guest_comparator_call<M: Memory>(
                 elems.push(buf);
             }
             // Scratch area for comparator operands (2 elements).
-            let scratch = bionic.alloc_guest_memory((size * 2) as u32, 8, &mut engine.mem);
-            if scratch.as_u32() == 0 {
+            let scratch = runner.alloc_scratch(engine, (size * 2) as u32);
+            if scratch == 0 {
                 return Ok(false);
             }
-            let scratch_a = scratch.as_u32();
+            let scratch_a = scratch;
             let scratch_b = scratch_a.wrapping_add(size as u32);
 
             // Bottom-up merge sort to keep comparator call count at O(n log n).
             let mut src: Vec<Vec<u8>> = elems;
             let mut dst: Vec<Vec<u8>> = vec![Vec::new(); nmemb];
             let mut width = 1usize;
-            let cmp = |a: &[u8], b: &[u8], engine: &mut DbtEngine<M>, bionic: &mut BionicBridge, jni: &mut JniBridge, gles: &mut Option<&mut GlesBridge>, audio: &mut Option<&mut AudioBridge>, asset: &mut Option<&mut AssetBridge>, hw_buffer: &mut Option<&mut HardwareBufferBridge>, vulkan: &mut Option<&mut VulkanBridge>| -> Result<i32, EngineError> {
-                engine.mem.write_bytes(GuestAddr::new(scratch_a), a)?;
-                engine.mem.write_bytes(GuestAddr::new(scratch_b), b)?;
-                let r = call_guest_callback(
-                    engine, bionic, jni, gles, audio, asset, hw_buffer, vulkan, &saved, compar,
-                    &[scratch_a, scratch_b],
-                )?;
-                Ok(r as i32)
-            };
             while width < nmemb {
                 let mut i = 0usize;
                 while i < nmemb {
@@ -215,7 +319,9 @@ fn handle_guest_comparator_call<M: Memory>(
                     let end = (i + 2 * width).min(nmemb);
                     let (mut l, mut r, mut k) = (i, mid, i);
                     while l < mid && r < end {
-                        let c = cmp(&src[l], &src[r], engine, bionic, jni, gles, audio, asset, hw_buffer, vulkan)?;
+                        engine.mem.write_bytes(GuestAddr::new(scratch_a), &src[l])?;
+                        engine.mem.write_bytes(GuestAddr::new(scratch_b), &src[r])?;
+                        let c = runner.call_comparator(engine, &saved, compar, scratch_a, scratch_b)?;
                         if c <= 0 {
                             dst[k] = std::mem::take(&mut src[l]);
                             l += 1;
@@ -245,7 +351,7 @@ fn handle_guest_comparator_call<M: Memory>(
                     .mem
                     .write_bytes(GuestAddr::new(base.wrapping_add((i * size) as u32)), e)?;
             }
-            bionic.free_guest_memory(scratch.as_u32());
+            runner.free_scratch(engine, scratch);
         }
         engine.cpu = saved;
         engine.cpu.set_reg(Reg::R0, 0);
@@ -276,10 +382,7 @@ fn handle_guest_comparator_call<M: Memory>(
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let elem = base.wrapping_add((mid * size) as u32);
-            let r = call_guest_callback(
-                engine, bionic, jni, gles, audio, asset, hw_buffer, vulkan, &saved, compar,
-                &[key_ptr, elem],
-            )? as i32;
+            let r = runner.call_comparator(engine, &saved, compar, key_ptr, elem)?;
             if r == 0 {
                 result = elem;
                 break;
@@ -293,6 +396,44 @@ fn handle_guest_comparator_call<M: Memory>(
     engine.cpu = saved;
     engine.cpu.set_reg(Reg::R0, result);
     Ok(true)
+}
+
+/// Handles qsort/bsearch with a guest comparator in the single-threaded
+/// dispatcher (direct bridge references).
+#[allow(clippy::too_many_arguments)]
+fn handle_guest_comparator_call<M: Memory>(
+    id: u32,
+    engine: &mut DbtEngine<M>,
+    bionic: &mut BionicBridge,
+    jni: &mut JniBridge,
+    gles: &mut Option<&mut GlesBridge>,
+    audio: &mut Option<&mut AudioBridge>,
+    asset: &mut Option<&mut AssetBridge>,
+    hw_buffer: &mut Option<&mut HardwareBufferBridge>,
+    vulkan: &mut Option<&mut VulkanBridge>,
+) -> Result<bool, EngineError> {
+    let mut runner = SingleThreadedRunner {
+        bionic,
+        jni,
+        gles: gles.as_deref_mut(),
+        audio: audio.as_deref_mut(),
+        asset: asset.as_deref_mut(),
+        hw_buffer: hw_buffer.as_deref_mut(),
+        vulkan: vulkan.as_deref_mut(),
+    };
+    handle_guest_comparator_call_with(id, engine, &mut runner)
+}
+
+/// Handles qsort/bsearch with a guest comparator in the multi-threaded
+/// dispatcher used by the real app runtime.
+fn handle_guest_comparator_call_mt<M: Memory>(
+    id: u32,
+    tid: u32,
+    engine: &mut DbtEngine<M>,
+    runtime: &SharedGuestRuntime,
+) -> Result<bool, EngineError> {
+    let mut runner = MtRunner { runtime, tid };
+    handle_guest_comparator_call_with(id, engine, &mut runner)
 }
 
 /// Invokes a 32-bit guest function with optional GLES, Audio, Asset, and HardwareBuffer passthrough support
@@ -785,6 +926,14 @@ fn dispatch_svc_mt<M: Memory>(
     runtime: &SharedGuestRuntime,
 ) -> Result<(Option<BlockingBionicOp>, Vec<crate::bionic::PendingThreadSpawn>), EngineError> {
     if (imm & 0xFFFF_0000) == BIONIC_SVC_MAGIC {
+        let id = imm & 0xFFFF;
+        if id == crate::bionic::BionicFuncId::Qsort as u32
+            || id == crate::bionic::BionicFuncId::Bsearch as u32
+        {
+            if handle_guest_comparator_call_mt(id, caller_tid, engine, runtime)? {
+                return Ok((None, Vec::new()));
+            }
+        }
         let mut bionic = runtime.bionic.lock().unwrap();
         bionic.current_thread_id = caller_tid;
         let _ = bionic.handle_svc(imm, &mut engine.cpu, &mut engine.mem)?;
@@ -984,4 +1133,105 @@ pub fn invoke_guest_mt<M: Memory + Clone + Send + Sync + 'static>(
     }
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walzer32_core::{FlatMemory, Memory};
+    use walzer32_rt::FutexManager;
+
+    fn setup_mt() -> (DbtEngine<FlatMemory>, SharedGuestRuntime) {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x7000_0000), 0x200_000);
+        let mut bionic = BionicBridge::new(
+            GuestAddr::new(0x7000_0000),
+            GuestAddr::new(0x7010_0000),
+            0x100_000,
+        );
+        bionic.install_stubs(&mut mem).unwrap();
+        let mut jni = JniBridge::new(GuestAddr::new(0x7005_0000));
+        jni.install(&mut mem).unwrap();
+        let runtime = SharedGuestRuntime::new(bionic, jni, FutexManager::new());
+        (DbtEngine::new(mem), runtime)
+    }
+
+    fn write_thumb_comparator(engine: &mut DbtEngine<FlatMemory>, addr: u32) {
+        // ldr r0, [r0]; ldr r1, [r1]; subs r0, r0, r1; bx lr
+        let code: [u16; 4] = [0x6800, 0x6809, 0x1A40, 0x4770];
+        for (i, hw) in code.iter().enumerate() {
+            engine
+                .mem
+                .write_u16(GuestAddr::new(addr + (i * 2) as u32), *hw)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_mt_dispatch_qsort_invokes_guest_comparator() {
+        let (mut engine, runtime) = setup_mt();
+        let compar = 0x7002_0001u32;
+        write_thumb_comparator(&mut engine, 0x7002_0000);
+
+        let array = 0x7002_1000u32;
+        for (i, &v) in [42u32, 10, 99, 3, 25].iter().enumerate() {
+            engine
+                .mem
+                .write_u32(GuestAddr::new(array + (i * 4) as u32), v)
+                .unwrap();
+        }
+        let sp = 0x701F_F000u32;
+        engine.cpu.set_sp(sp);
+        engine.cpu.set_lr(0x7003_0000);
+        engine.cpu.set_pc(GuestAddr::new(0x7002_8000));
+        engine.cpu.set_reg(Reg::R0, array);
+        engine.cpu.set_reg(Reg::R1, 5);
+        engine.cpu.set_reg(Reg::R2, 4);
+        engine.cpu.set_reg(Reg::R3, compar);
+
+        let imm = crate::bionic::BIONIC_SVC_MAGIC | (crate::bionic::BionicFuncId::Qsort as u32);
+        let (blocking, spawns) = dispatch_svc_mt(imm, 1000, &mut engine, &runtime).unwrap();
+        assert!(blocking.is_none() && spawns.is_empty());
+
+        let mut sorted = [0u32; 5];
+        for (i, slot) in sorted.iter_mut().enumerate() {
+            *slot = engine
+                .mem
+                .read_u32(GuestAddr::new(array + (i * 4) as u32))
+                .unwrap();
+        }
+        assert_eq!(sorted, [3, 10, 25, 42, 99]);
+        assert_eq!(engine.cpu.reg(Reg::R0), 0);
+        assert_eq!(engine.cpu.pc(), GuestAddr::new(0x7002_8000));
+        assert_eq!(engine.cpu.sp(), sp);
+        assert_eq!(engine.cpu.lr(), 0x7003_0000);
+    }
+
+    #[test]
+    fn test_mt_dispatch_bsearch_invokes_guest_comparator() {
+        let (mut engine, runtime) = setup_mt();
+        let compar = 0x7002_0001u32;
+        write_thumb_comparator(&mut engine, 0x7002_0000);
+
+        let array = 0x7002_1000u32;
+        for (i, &v) in [3u32, 10, 25, 42, 99].iter().enumerate() {
+            engine
+                .mem
+                .write_u32(GuestAddr::new(array + (i * 4) as u32), v)
+                .unwrap();
+        }
+        let key = 0x7002_2000u32;
+        engine.mem.write_u32(GuestAddr::new(key), 25).unwrap();
+        let sp = 0x701F_F000u32;
+        engine.cpu.set_sp(sp);
+        engine.cpu.set_pc(GuestAddr::new(0x7002_8000));
+        engine.cpu.set_reg(Reg::R0, key);
+        engine.cpu.set_reg(Reg::R1, array);
+        engine.cpu.set_reg(Reg::R2, 5);
+        engine.cpu.set_reg(Reg::R3, 4);
+        engine.mem.write_u32(GuestAddr::new(sp), compar).unwrap();
+
+        let imm = crate::bionic::BIONIC_SVC_MAGIC | (crate::bionic::BionicFuncId::Bsearch as u32);
+        dispatch_svc_mt(imm, 1000, &mut engine, &runtime).unwrap();
+        assert_eq!(engine.cpu.reg(Reg::R0), array + 8);
+    }
 }
