@@ -168,7 +168,7 @@ impl A64Compiler {
         for (idx, inst) in block.insts.iter().enumerate() {
             let pc_val = block.pc_read_val(idx);
             let pc_mem_val = block.pc_mem_read_val(idx);
-            Self::compile_guarded_inst(&mut asm, inst, live_flags[idx], pc_val, pc_mem_val);
+            Self::compile_guarded_inst(&mut asm, inst, live_flags[idx], pc_val, pc_mem_val, block.is_thumb);
         }
 
         // 4. Compile block exit (handles fallbacks, chaining sites, and epilogue restore)
@@ -222,7 +222,7 @@ impl A64Compiler {
 
             let pc_val = sb.pc_read_val(idx);
             let pc_mem_val = sb.pc_mem_read_val(idx);
-            Self::compile_guarded_inst(&mut asm, inst, live_flags[idx], pc_val, pc_mem_val);
+            Self::compile_guarded_inst(&mut asm, inst, live_flags[idx], pc_val, pc_mem_val, sb.is_thumb);
         }
 
         while se_idx < sb.side_exits.len() {
@@ -429,12 +429,28 @@ impl A64Compiler {
         live
     }
 
+    /// Stores an ALU result into its guest destination register. For Thumb ALU PC writes
+    /// (`MOV pc, Rm`, etc.) the architecture ignores bit[0] and stays in Thumb state; setting
+    /// bit[0] in CpuState.pc makes the indirect exit payload select Thumb while the engine
+    /// clears bit[0] to form the target address. In ARM state bit[0] already selects the ISA.
+    fn store_alu_result(asm: &mut A64Assembler, dst: A64Reg, rd: Reg, force_thumb_bit: bool) {
+        if force_thumb_bit {
+            asm.mov_imm32(A64Reg::X12, 1);
+            asm.orr_w_reg(dst, dst, A64Reg::X12);
+        }
+        if pinned_reg(rd).is_none() {
+            let rd_offset = (rd.index() * 4) as u32;
+            asm.str_w_imm(dst, A64Reg::X0, rd_offset);
+        }
+    }
+
     fn compile_guarded_inst(
         asm: &mut A64Assembler,
         inst: &ArmInst,
         flags_needed: bool,
         pc_val: u32,
         pc_mem_val: u32,
+        is_thumb: bool,
     ) {
         let skip_site = if let Some(inv_cond) = inst.cond.invert() {
             let skip_idx = asm.cursor();
@@ -448,7 +464,7 @@ impl A64Compiler {
             None
         };
 
-        Self::compile_inst(asm, inst, flags_needed, pc_val, pc_mem_val);
+        Self::compile_inst(asm, inst, flags_needed, pc_val, pc_mem_val, is_thumb);
 
         if let Some((skip_idx, inv_cond)) = skip_site {
             let end_idx = asm.cursor();
@@ -470,6 +486,7 @@ impl A64Compiler {
         flags_needed: bool,
         pc_val: u32,
         pc_mem_val: u32,
+        is_thumb: bool,
     ) {
         match &inst.op {
             Op::Nop => {
@@ -502,6 +519,10 @@ impl A64Compiler {
 
                 // 1. Destination register: if pinned, compute directly into pinned register with zero spills!
                 let dst_reg = pinned_reg(*rd).unwrap_or(A64Reg::X11);
+                // Thumb ALUWritePC ignores bit[0] of the result and stays in Thumb state.
+                // The indirect exit payload encodes the target ISA state in bit[0], so force
+                // bit[0] in the value written to CpuState.pc for Thumb PC-writing ALU ops.
+                let force_thumb_pc = is_thumb && rd.is_pc() && !op.is_test();
 
                 // 2. Load rn: if pinned, returns host pinned register directly with 0 instructions
                 let rn_reg = load_guest_reg_with_pc(asm, A64Reg::X9, *rn, pc_val);
@@ -516,9 +537,7 @@ impl A64Compiler {
                                 } else {
                                     asm.add_w_imm(dst_reg, rn_reg, *imm as u16);
                                 }
-                                if pinned_reg(*rd).is_none() {
-                                    asm.str_w_imm(dst_reg, A64Reg::X0, (rd.index() * 4) as u32);
-                                }
+                                Self::store_alu_result(asm, dst_reg, *rd, force_thumb_pc);
                                 return;
                             }
                             AluOp::Sub => {
@@ -527,9 +546,7 @@ impl A64Compiler {
                                 } else {
                                     asm.sub_w_imm(dst_reg, rn_reg, *imm as u16);
                                 }
-                                if pinned_reg(*rd).is_none() {
-                                    asm.str_w_imm(dst_reg, A64Reg::X0, (rd.index() * 4) as u32);
-                                }
+                                Self::store_alu_result(asm, dst_reg, *rd, force_thumb_pc);
                                 return;
                             }
                             AluOp::Cmp => {
@@ -541,9 +558,7 @@ impl A64Compiler {
                     }
                     if matches!(op, AluOp::Mov) && *imm <= 0xFFFF && !effective_set_flags {
                         asm.movz_w(dst_reg, *imm as u16, 0);
-                        if pinned_reg(*rd).is_none() {
-                            asm.str_w_imm(dst_reg, A64Reg::X0, (rd.index() * 4) as u32);
-                        }
+                        Self::store_alu_result(asm, dst_reg, *rd, force_thumb_pc);
                         return;
                     }
                 }
@@ -761,9 +776,8 @@ impl A64Compiler {
                 }
 
                 // 6. Store back to CpuState only if destination register was unpinned
-                if !op.is_test() && pinned_reg(*rd).is_none() {
-                    let rd_offset = (rd.index() * 4) as u32;
-                    asm.str_w_imm(dst_reg, A64Reg::X0, rd_offset);
+                if !op.is_test() {
+                    Self::store_alu_result(asm, dst_reg, *rd, force_thumb_pc);
                 }
             }
             Op::Mul {
@@ -3869,5 +3883,63 @@ mod tests {
         // R2 is pinned to W21 (index 21): MOVZ W21, #0x7844 => 0x5280_0015 | (0x7844 << 5)
         let movz_w21_7844 = 0x5280_0015u32 | (0x7844u32 << 5);
         assert!(words.contains(&movz_w21_7844), "expected MOVZ W21, #0x7844 in {words:08x?}");
+    }
+
+    #[test]
+    fn test_thumb_mov_pc_rm_sets_thumb_bit_in_exit_payload() {
+        // Reproduces libgame.so+0x211348 `mov pc, r2` (Thumb jump table dispatch into
+        // even halfword-aligned code). Thumb ALUWritePC ignores bit[0] and stays Thumb,
+        // so the compiled store to CpuState.pc must force bit[0] for the indirect exit
+        // payload (engine derives thumb state from payload bit[0]).
+        let inst = ArmInst::new(
+            Cond::AL,
+            Op::Alu {
+                op: AluOp::Mov,
+                set_flags: false,
+                rd: Reg::PC,
+                rn: Reg::R2,
+                op2: Operand2::Reg {
+                    rm: Reg::R2,
+                    shift: walzer32_decoder::Shift {
+                        shift_type: ShiftType::Lsl,
+                        amount: ShiftAmount::Imm(0),
+                    },
+                },
+            },
+            0x4697,
+        );
+
+        let mut thumb_block = IrBlock::new(GuestAddr::new(0x7800), true);
+        thumb_block.insts.push(inst.clone());
+        thumb_block.exit = BlockExit::Indirect(Reg::PC);
+        let compiled = A64Compiler::compile(&thumb_block);
+        let words: Vec<u32> = compiled
+            .code_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let body = &words[(PROLOGUE_BYTE_SIZE / 4)..];
+        // MOVZ W12, #1 = 0x5280_0000 | (1 << 5) | 12
+        let movz_w12_1 = 0x5280_0000u32 | (1u32 << 5) | 12;
+        assert!(body.contains(&movz_w12_1), "expected MOVZ W12, #1 in {body:08x?}");
+        // ORR W11, W11, W12 = 0x2A00_0000 | (12 << 16) | (11 << 5) | 11
+        let orr_w11_w11_w12 = 0x2A00_0000u32 | (12 << 16) | (11 << 5) | 11;
+        assert!(body.contains(&orr_w11_w11_w12), "expected ORR W11, W11, W12 in {body:08x?}");
+        // STR W11, [X0, #60] (CpuState.pc)
+        let str_w11_pc = 0xB900_0000u32 | (15 << 10) | 11;
+        assert!(body.contains(&str_w11_pc), "expected STR W11, [X0, #60] in {body:08x?}");
+
+        // ARM state MOV pc, Rm interworks via bit[0] and must not force the Thumb bit.
+        let mut arm_block = IrBlock::new(GuestAddr::new(0x7800), false);
+        arm_block.insts.push(inst);
+        arm_block.exit = BlockExit::Indirect(Reg::PC);
+        let compiled = A64Compiler::compile(&arm_block);
+        let words: Vec<u32> = compiled
+            .code_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let body = &words[(PROLOGUE_BYTE_SIZE / 4)..];
+        assert!(!body.contains(&orr_w11_w11_w12), "ARM MOV pc, Rm must not force Thumb bit in {body:08x?}");
     }
 }

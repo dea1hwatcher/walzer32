@@ -223,8 +223,10 @@ impl Interpreter {
                     if rd.is_pc() {
                         let target = GuestAddr::new(res & !1);
                         cpu.set_pc(target);
-                        if (res & 1) != 0 {
-                            cpu.set_thumb(true);
+                        // ALUWritePC: in Thumb state bit[0] is ignored and execution stays in
+                        // Thumb; in ARM state (ARMv7) bit[0] selects the instruction set state.
+                        if !is_thumb {
+                            cpu.set_thumb((res & 1) != 0);
                         }
                         return Ok(StepResult::Branch { target });
                     } else {
@@ -410,9 +412,8 @@ impl Interpreter {
                     } else if rd.is_pc() {
                         let target = GuestAddr::new(val & !1);
                         cpu.set_pc(target);
-                        if (val & 1) != 0 {
-                            cpu.set_thumb(true);
-                        }
+                        // LoadWritePC: interworking branch, bit[0] selects ARM/Thumb state.
+                        cpu.set_thumb((val & 1) != 0);
                         return Ok(StepResult::Branch { target });
                     } else {
                         cpu.set_reg(rd, val);
@@ -502,9 +503,8 @@ impl Interpreter {
                 if pc_loaded {
                     let target = GuestAddr::new(pc_val & !1);
                     cpu.set_pc(target);
-                    if (pc_val & 1) != 0 {
-                        cpu.set_thumb(true);
-                    }
+                    // LoadWritePC: interworking branch, bit[0] selects ARM/Thumb state.
+                    cpu.set_thumb((pc_val & 1) != 0);
                     return Ok(StepResult::Branch { target });
                 }
 
@@ -4082,5 +4082,69 @@ mod tests {
         assert!(!cpu.is_thumb(), "BLX immediate from Thumb must switch to ARM state");
         assert_eq!(cpu.pc(), GuestAddr::new(expected & !1));
         assert_eq!(cpu.lr(), 0x1004 | 1);
+    }
+
+    #[test]
+    fn test_interp_thumb_mov_pc_rm_stays_thumb_even_target() {
+        // libgame.so+0x211348 `mov pc, r2` (Thumb jump table dispatch): Thumb ALUWritePC
+        // ignores bit[0] of the target and stays in Thumb state.
+        let mut cpu = CpuState::new();
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x1000);
+        mem.write_u16(GuestAddr::new(0x1000), 0x4697).unwrap(); // mov pc, r2
+        cpu.set_thumb(true);
+        cpu.set_pc(GuestAddr::new(0x1000));
+        cpu.set_reg(Reg::R2, 0x1100); // even Thumb code address
+
+        let res = Interpreter::step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(
+            res,
+            StepResult::Branch {
+                target: GuestAddr::new(0x1100)
+            }
+        );
+        assert!(cpu.is_thumb(), "Thumb MOV pc, Rm must stay in Thumb state");
+        assert_eq!(cpu.pc(), GuestAddr::new(0x1100));
+    }
+
+    #[test]
+    fn test_interp_arm_mov_pc_rm_interworks() {
+        let mut cpu = CpuState::new();
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x1000);
+        mem.write_u32(GuestAddr::new(0x1000), 0xE1A0_F002).unwrap(); // mov pc, r2
+        cpu.set_pc(GuestAddr::new(0x1000));
+        cpu.set_reg(Reg::R2, 0x1101); // odd -> Thumb
+
+        let res = Interpreter::step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(
+            res,
+            StepResult::Branch {
+                target: GuestAddr::new(0x1100)
+            }
+        );
+        assert!(cpu.is_thumb(), "ARM MOV pc, Rm with bit[0]=1 switches to Thumb");
+        assert_eq!(cpu.pc(), GuestAddr::new(0x1100));
+    }
+
+    #[test]
+    fn test_interp_thumb_pop_pc_even_switches_to_arm() {
+        // LoadWritePC in Thumb is an interworking branch: bit[0] of the loaded value
+        // selects the instruction set state, so an even address returns to ARM.
+        let mut cpu = CpuState::new();
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x2000);
+        mem.write_u16(GuestAddr::new(0x1000), 0xBD00).unwrap(); // pop {pc}
+        mem.write_u32(GuestAddr::new(0x2800), 0x2000).unwrap(); // even -> ARM
+        cpu.set_thumb(true);
+        cpu.set_pc(GuestAddr::new(0x1000));
+        cpu.set_sp(0x2800);
+
+        let res = Interpreter::step(&mut cpu, &mut mem).unwrap();
+        assert_eq!(
+            res,
+            StepResult::Branch {
+                target: GuestAddr::new(0x2000)
+            }
+        );
+        assert!(!cpu.is_thumb(), "Thumb POP {{pc}} with bit[0]=0 switches to ARM");
+        assert_eq!(cpu.pc(), GuestAddr::new(0x2000));
     }
 }
