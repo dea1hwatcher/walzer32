@@ -160,6 +160,29 @@ impl<'a> ApkPackage<'a> {
         Ok(bytes)
     }
 
+    /// Include secondary DEX files at the APK root, without scanning assets.
+    pub fn native_declarations(&self) -> Vec<DexNativeMethod> {
+        let mut methods = self.dex.as_ref().map(|d| d.native_methods.clone()).unwrap_or_default();
+        let mut secondary: Vec<(&str, u32)> = self
+            .archive
+            .entries
+            .keys()
+            .filter_map(|name| {
+                let num = name.strip_prefix("classes")?.strip_suffix(".dex")?.parse::<u32>().ok()?;
+                (num >= 2).then_some((name.as_str(), num))
+            })
+            .collect();
+        secondary.sort_by_key(|&(name, num)| (num, name));
+        for (name, _) in secondary {
+            if let Ok(bytes) = self.archive.read_file(name) {
+                if let Ok(dex) = DexParser::parse(&bytes) {
+                    methods.extend(dex.native_methods);
+                }
+            }
+        }
+        methods
+    }
+
     /// Matches DEX native method declarations against 32-bit .so exported symbols
     pub fn resolve_jni_bindings(
         &self,

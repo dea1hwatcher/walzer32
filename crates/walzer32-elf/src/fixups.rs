@@ -117,11 +117,21 @@ pub fn sanitize_elf_headers(elf: &mut [u8]) -> Result<ElfFixupReport, &'static s
                 LittleEndian::write_u32(&mut elf[entry_pos + 4..entry_pos + 8], new_flags);
                 report.df_textrel_cleared = true;
             }
-        } else if d_tag == DT_NEEDED && strtab_offset.is_some() {
-            let strtab_off = strtab_offset.unwrap();
-            let name_off = strtab_off + d_val as usize;
-            let max_len = strsz.map(|s| strtab_off + s - name_off).unwrap_or(256);
-            let actual_max = max_len.min(elf.len().saturating_sub(name_off));
+        } else if d_tag == DT_NEEDED && let Some(strtab_off) = strtab_offset {
+            let Some(name_off) = strtab_off.checked_add(d_val as usize) else {
+                continue;
+            };
+            if name_off >= elf.len() {
+                continue;
+            }
+            let max_len = match strsz {
+                Some(s) => match strtab_off.checked_add(s).and_then(|end| end.checked_sub(name_off)) {
+                    Some(rem) => rem,
+                    None => continue,
+                },
+                None => 256,
+            };
+            let actual_max = max_len.min(elf.len() - name_off);
 
             let mut str_bytes = Vec::new();
             for &b in &elf[name_off..name_off + actual_max] {
@@ -131,17 +141,62 @@ pub fn sanitize_elf_headers(elf: &mut [u8]) -> Result<ElfFixupReport, &'static s
                 str_bytes.push(b);
             }
 
-            if let Some(slash_idx) = std::str::from_utf8(&str_bytes).ok().and_then(|s| s.rfind('/')) {
-                let name_str = std::str::from_utf8(&str_bytes).unwrap();
+            if let Ok(name_str) = std::str::from_utf8(&str_bytes)
+                && let Some(slash_idx) = name_str.rfind('/')
+            {
                 let original = name_str.to_string();
                 let basename = name_str[slash_idx + 1..].to_string();
-                // Advance d_val offset to point directly past the last slash
-                let new_d_val = d_val + (slash_idx as u32 + 1);
-                LittleEndian::write_u32(&mut elf[entry_pos + 4..entry_pos + 8], new_d_val);
-                report.sanitized_needed.push((original, basename));
+                if let Some(new_d_val) = d_val.checked_add(slash_idx as u32 + 1) {
+                    LittleEndian::write_u32(&mut elf[entry_pos + 4..entry_pos + 8], new_d_val);
+                    report.sanitized_needed.push((original, basename));
+                }
             }
         }
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fixup_malformed_dt_needed_does_not_panic() {
+        // Minimal 32-bit ELF with PT_DYNAMIC pointing to DT_STRTAB=0x100, DT_STRSZ=4,
+        // and DT_NEEDED with out-of-bounds d_val=0xFFFF (previously panicked via underflow/slice).
+        let mut elf = vec![0u8; 0x140];
+        elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        LittleEndian::write_u32(&mut elf[28..32], 52); // e_phoff
+        LittleEndian::write_u16(&mut elf[42..44], 32); // e_phentsize
+        LittleEndian::write_u16(&mut elf[44..46], 2);  // e_phnum
+
+        // Phdr 0: PT_LOAD covering 0x0..0x140 at vaddr 0x0
+        let ph0 = 52;
+        LittleEndian::write_u32(&mut elf[ph0..ph0 + 4], PT_LOAD);
+        LittleEndian::write_u32(&mut elf[ph0 + 4..ph0 + 8], 0);
+        LittleEndian::write_u32(&mut elf[ph0 + 8..ph0 + 12], 0);
+        let elf_len = elf.len() as u32;
+        LittleEndian::write_u32(&mut elf[ph0 + 16..ph0 + 20], elf_len);
+        LittleEndian::write_u32(&mut elf[ph0 + 20..ph0 + 24], elf_len);
+
+        // Phdr 1: PT_DYNAMIC at 0x80, size 32 (4 entries)
+        let ph1 = 84;
+        LittleEndian::write_u32(&mut elf[ph1..ph1 + 4], PT_DYNAMIC);
+        LittleEndian::write_u32(&mut elf[ph1 + 4..ph1 + 8], 0x80);
+        LittleEndian::write_u32(&mut elf[ph1 + 16..ph1 + 20], 32);
+
+        LittleEndian::write_u32(&mut elf[0x80..0x84], DT_STRTAB);
+        LittleEndian::write_u32(&mut elf[0x84..0x88], 0x100);
+        LittleEndian::write_u32(&mut elf[0x88..0x8C], DT_STRSZ);
+        LittleEndian::write_u32(&mut elf[0x8C..0x90], 4);
+        LittleEndian::write_u32(&mut elf[0x90..0x94], DT_NEEDED);
+        LittleEndian::write_u32(&mut elf[0x94..0x98], 0xFFFF);
+        LittleEndian::write_u32(&mut elf[0x98..0x9C], DT_NULL);
+
+        let report = sanitize_elf_headers(&mut elf).unwrap();
+        assert!(report.sanitized_needed.is_empty());
+    }
 }

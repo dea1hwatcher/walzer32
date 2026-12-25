@@ -9,4 +9,4 @@ walzer32-core = { path = "../walzer32-core" }
 walzer32-elf = { path = "../walzer32-elf" }
 byteorder.workspace = true
 thiserror.workspace = true
-miniz_oxide = "0.9.1"
+miniz_oxide.workspace = true

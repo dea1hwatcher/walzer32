@@ -41,8 +41,15 @@ fn build_mock_dex() -> Vec<u8> {
     LittleEndian::write_u32(&mut dex[type_ids_off..type_ids_off + 4], 0); // type 0 -> str0
     LittleEndian::write_u32(&mut dex[type_ids_off + 4..type_ids_off + 8], 2); // type 1 -> str2 (V)
 
+    // Prototype 0 is ()V, with no parameter type list.
+    let proto_ids_off = type_ids_off + 8;
+    LittleEndian::write_u32(&mut dex[72..76], 1);
+    LittleEndian::write_u32(&mut dex[76..80], proto_ids_off as u32);
+    LittleEndian::write_u32(&mut dex[proto_ids_off..proto_ids_off + 4], 2);
+    LittleEndian::write_u32(&mut dex[proto_ids_off + 4..proto_ids_off + 8], 1);
+
     // Method table: 1 method
-    let method_ids_off = type_ids_off + 8;
+    let method_ids_off = proto_ids_off + 12;
     LittleEndian::write_u32(&mut dex[88..92], 1); // method_ids_size
     LittleEndian::write_u32(&mut dex[92..96], method_ids_off as u32);
     LittleEndian::write_u16(&mut dex[method_ids_off..method_ids_off + 2], 0); // class_idx = 0
@@ -105,8 +112,29 @@ fn test_dex_native_method_parsing() {
     let method = &dex.native_methods[0];
     assert_eq!(method.class_name, "com.example.game.MainActivity");
     assert_eq!(method.method_name, "nativeInit");
+    assert_eq!(method.signature, "()V");
     assert!(method.is_static);
     assert_eq!(method.jni_symbol, "Java_com_example_game_MainActivity_nativeInit");
+}
+
+#[test]
+fn malformed_prototype_is_not_registered() {
+    let mut dex = build_mock_dex();
+    LittleEndian::write_u32(&mut dex[72..76], 0);
+    assert!(DexParser::parse(&dex).unwrap().native_methods.is_empty());
+}
+
+#[test]
+fn secondary_dex_exports_are_discovered() {
+    let mut builder = ZipBuilder::new();
+    builder.add_file("classes.dex", &walzer32_apk::generate_walzer32_bootstrap_dex());
+    builder.add_file("classes2.dex", &build_mock_dex());
+    builder.add_file("assets/classes3.dex", &build_mock_dex());
+    let apk_data = builder.build();
+    let declarations = ApkPackage::open(&apk_data).unwrap().native_declarations();
+    assert_eq!(declarations.len(), 2);
+    assert!(declarations.iter().any(|d| d.signature == "()V"));
+    assert!(declarations.iter().any(|d| d.signature == "(Ljava/lang/String;)I"));
 }
 
 #[test]

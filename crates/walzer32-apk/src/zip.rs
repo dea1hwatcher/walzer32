@@ -20,34 +20,9 @@ pub enum ZipError {
     Io(#[from] std::io::Error),
 }
 
-/// Precomputed CRC32 IEEE 802.3 lookup table
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if c & 1 != 0 {
-                c = 0xEDB8_8320 ^ (c >> 1);
-            } else {
-                c >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-};
-
 /// Computes standard IEEE 802.3 CRC32 checksum for a slice of bytes
 pub fn calculate_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
+    walzer32_core::calculate_crc32_ieee(data)
 }
 
 /// Metadata and location for a file stored inside a ZIP archive
@@ -128,15 +103,17 @@ impl<'a> ZipArchive<'a> {
         let cd_size = LittleEndian::read_u32(&self.data[eocd + 12..eocd + 16]) as usize;
         let cd_offset = LittleEndian::read_u32(&self.data[eocd + 16..eocd + 20]) as usize;
 
-        if cd_offset + cd_size > self.data.len() {
+        let cd_end = cd_offset.checked_add(cd_size).ok_or(ZipError::Truncated)?;
+        if cd_end > self.data.len() {
             return Err(ZipError::Truncated);
         }
 
         let mut cur = cd_offset;
         for _ in 0..total_entries {
-            if cur + 46 > self.data.len() {
-                break;
-            }
+            let hdr_end = match cur.checked_add(46) {
+                Some(v) if v <= self.data.len() => v,
+                _ => break,
+            };
 
             let sig = LittleEndian::read_u32(&self.data[cur..cur + 4]);
             if sig != 0x02014B50 {
@@ -152,7 +129,11 @@ impl<'a> ZipArchive<'a> {
             let comment_len = LittleEndian::read_u16(&self.data[cur + 32..cur + 34]) as usize;
             let local_header_offset = LittleEndian::read_u32(&self.data[cur + 42..cur + 46]) as usize;
 
-            let name_bytes = &self.data[cur + 46..cur + 46 + name_len];
+            let name_end = match hdr_end.checked_add(name_len) {
+                Some(v) if v <= self.data.len() => v,
+                _ => return Err(ZipError::Truncated),
+            };
+            let name_bytes = &self.data[hdr_end..name_end];
             let name = String::from_utf8_lossy(name_bytes).to_string();
 
             self.entries.insert(
@@ -167,7 +148,13 @@ impl<'a> ZipArchive<'a> {
                 },
             );
 
-            cur += 46 + name_len + extra_len + comment_len;
+            cur = match name_end
+                .checked_add(extra_len)
+                .and_then(|v| v.checked_add(comment_len))
+            {
+                Some(v) => v,
+                None => return Err(ZipError::Truncated),
+            };
         }
 
         Ok(())
@@ -178,7 +165,8 @@ impl<'a> ZipArchive<'a> {
         let entry = self.entries.get(name).ok_or(ZipError::EocdNotFound)?;
         let off = entry.local_header_offset;
 
-        if off + 30 > self.data.len() {
+        let lfh_end = off.checked_add(30).ok_or(ZipError::Truncated)?;
+        if lfh_end > self.data.len() {
             return Err(ZipError::Truncated);
         }
 
@@ -192,8 +180,13 @@ impl<'a> ZipArchive<'a> {
 
         let name_len = LittleEndian::read_u16(&self.data[off + 26..off + 28]) as usize;
         let extra_len = LittleEndian::read_u16(&self.data[off + 28..off + 30]) as usize;
-        let data_start = off + 30 + name_len + extra_len;
-        let data_end = data_start + entry.compressed_size;
+        let data_start = lfh_end
+            .checked_add(name_len)
+            .and_then(|v| v.checked_add(extra_len))
+            .ok_or(ZipError::Truncated)?;
+        let data_end = data_start
+            .checked_add(entry.compressed_size)
+            .ok_or(ZipError::Truncated)?;
 
         if data_end > self.data.len() {
             return Err(ZipError::Truncated);
@@ -412,5 +405,30 @@ impl ZipBuilder {
         let bytes = self.build();
         fs::write(path, bytes)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zip_overflow_offsets_rejected_as_truncated() {
+        let mut builder = ZipBuilder::new();
+        builder.add_file("hello.txt", b"world");
+        let mut bytes = builder.build();
+        let eocd = bytes.len() - 22;
+        // Corrupt cd_offset + cd_size so it overflows usize on 32/64-bit checks (u32::MAX + u32::MAX)
+        LittleEndian::write_u32(&mut bytes[eocd + 12..eocd + 16], u32::MAX);
+        LittleEndian::write_u32(&mut bytes[eocd + 16..eocd + 20], u32::MAX);
+        assert!(matches!(ZipArchive::new(&bytes), Err(ZipError::Truncated)));
+
+        // Corrupt local_header_offset in central directory
+        let mut bytes2 = builder.build();
+        let eocd2 = bytes2.len() - 22;
+        let cd_off = LittleEndian::read_u32(&bytes2[eocd2 + 16..eocd2 + 20]) as usize;
+        LittleEndian::write_u32(&mut bytes2[cd_off + 42..cd_off + 46], u32::MAX);
+        let z = ZipArchive::new(&bytes2).unwrap();
+        assert!(matches!(z.read_file("hello.txt"), Err(ZipError::Truncated)));
     }
 }

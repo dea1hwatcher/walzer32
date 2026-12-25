@@ -66,6 +66,14 @@ pub trait Memory {
         }
         Ok(cur)
     }
+
+    fn atomic_cmpxchg_u64(&mut self, addr: GuestAddr, expected: u64, new: u64) -> Result<u64, MemoryError> {
+        let cur = self.read_u64(addr)?;
+        if cur == expected {
+            self.write_u64(addr, new)?;
+        }
+        Ok(cur)
+    }
 }
 
 /// Simple Flat Memory for testing and reference emulation
@@ -244,6 +252,36 @@ impl Memory for FlatMemory {
             Ok(cur)
         }
     }
+
+    fn atomic_cmpxchg_u64(&mut self, addr: GuestAddr, expected: u64, new: u64) -> Result<u64, MemoryError> {
+        let off = self.check_access(addr, 8, true)?;
+        let raw_ptr = unsafe { self.data.as_mut_ptr().add(off) };
+        if (addr.as_u32() & 7) == 0 && (raw_ptr as usize).is_multiple_of(8) {
+            unsafe {
+                let atomic_ptr = raw_ptr as *const std::sync::atomic::AtomicU64;
+                let res = (*atomic_ptr).compare_exchange(
+                    expected,
+                    new,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                match res {
+                    Ok(prev) => {
+                        crate::GlobalExclusiveMonitor::global().clear_all(addr.as_u32());
+                        Ok(prev)
+                    }
+                    Err(actual) => Ok(actual),
+                }
+            }
+        } else {
+            let cur = LittleEndian::read_u64(&self.data[off..off + 8]);
+            if cur == expected {
+                LittleEndian::write_u64(&mut self.data[off..off + 8], new);
+                crate::GlobalExclusiveMonitor::global().clear_all(addr.as_u32());
+            }
+            Ok(cur)
+        }
+    }
 }
 
 /// Thread-safe shared guest memory for concurrent DBT execution
@@ -322,4 +360,42 @@ impl Memory for SharedMemory {
     fn atomic_cmpxchg_u32(&mut self, addr: GuestAddr, expected: u32, new: u32) -> Result<u32, MemoryError> {
         self.inner.write().unwrap().atomic_cmpxchg_u32(addr, expected, new)
     }
+
+    fn atomic_cmpxchg_u64(&mut self, addr: GuestAddr, expected: u64, new: u64) -> Result<u64, MemoryError> {
+        self.inner.write().unwrap().atomic_cmpxchg_u64(addr, expected, new)
+    }
+}
+
+/// Default safety ceiling when reading NUL-terminated strings from guest memory.
+pub const DEFAULT_MAX_CSTRING_LEN: usize = 65_536;
+
+/// Reads a NUL-terminated byte string from guest memory up to `max_len` bytes.
+/// Returns an empty `Vec` when `addr == 0`.
+pub fn read_guest_cstring_bytes(
+    mem: &(impl Memory + ?Sized),
+    addr: GuestAddr,
+    max_len: usize,
+) -> Result<Vec<u8>, MemoryError> {
+    if addr.as_u32() == 0 {
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::new();
+    for offset in 0..max_len {
+        let b = mem.read_u8(addr.add(offset as u32))?;
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    Ok(bytes)
+}
+
+/// Reads a lossy UTF-8 NUL-terminated C string from guest memory up to `max_len` bytes.
+pub fn read_guest_cstring(
+    mem: &(impl Memory + ?Sized),
+    addr: GuestAddr,
+    max_len: usize,
+) -> Result<String, MemoryError> {
+    let bytes = read_guest_cstring_bytes(mem, addr, max_len)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

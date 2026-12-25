@@ -388,6 +388,34 @@ impl ArenaMemory {
             }
         }
     }
+
+    pub fn cas_u64(
+        &self,
+        addr: GuestAddr,
+        expected: u64,
+        new: u64,
+    ) -> Result<u64, MemoryError> {
+        if (addr.as_u32() & 7) != 0 {
+            return Err(MemoryError::Misaligned { addr, align: 8 });
+        }
+        self.check_committed(addr, 8)?;
+        unsafe {
+            let atomic_ptr = self.base_ptr.add(addr.as_u32() as usize) as *const std::sync::atomic::AtomicU64;
+            let res = (*atomic_ptr).compare_exchange(
+                expected,
+                new,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            match res {
+                Ok(prev) => {
+                    crate::GlobalExclusiveMonitor::global().clear_all(addr.as_u32());
+                    Ok(prev)
+                }
+                Err(actual) => Ok(actual),
+            }
+        }
+    }
 }
 
 impl Drop for ArenaMemory {
@@ -621,6 +649,10 @@ impl Memory for SharedArenaMemory {
 
     fn atomic_cmpxchg_u32(&mut self, addr: GuestAddr, expected: u32, new: u32) -> Result<u32, MemoryError> {
         self.inner.read().unwrap().cas_u32(addr, expected, new)
+    }
+
+    fn atomic_cmpxchg_u64(&mut self, addr: GuestAddr, expected: u64, new: u64) -> Result<u64, MemoryError> {
+        self.inner.read().unwrap().cas_u64(addr, expected, new)
     }
 
     fn commit_range(&mut self, addr: GuestAddr, len: usize) -> Result<(), MemoryError> {

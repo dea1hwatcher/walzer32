@@ -23,6 +23,8 @@ pub struct DexNativeMethod {
     pub class_name: String,
     pub method_name: String,
     pub return_type: String,
+    /// Full JNI descriptor from the DEX proto_id, including the return type.
+    pub signature: String,
     pub is_static: bool,
     /// JNI standard mangled C function symbol name (e.g. Java_com_example_MainActivity_nativeInit)
     pub jni_symbol: String,
@@ -161,6 +163,30 @@ impl<'a> DexParser<'a> {
         (result, count)
     }
 
+    fn prototype(&self, index: usize) -> Option<(String, String)> {
+        let word = |off: usize| Some(LittleEndian::read_u32(self.data.get(off..off + 4)?) as usize);
+        if index >= word(72)? {
+            return None;
+        }
+        let proto_off = index.checked_mul(12)?;
+        let proto = word(76)?.checked_add(proto_off)?;
+        let ret = self.types.get(word(proto.checked_add(4)?)?)?;
+        let list = word(proto.checked_add(8)?)?;
+        let mut signature = String::from("(");
+        if list != 0 {
+            let count = word(list)?;
+            let params_start = list.checked_add(4)?;
+            let params_end = params_start.checked_add(count.checked_mul(2)?)?;
+            let params = self.data.get(params_start..params_end)?;
+            for entry in params.chunks_exact(2) {
+                signature.push_str(self.types.get(LittleEndian::read_u16(entry) as usize)?);
+            }
+        }
+        signature.push(')');
+        signature.push_str(ret);
+        Some((signature, ret.clone()))
+    }
+
     fn parse_classes(&self) -> Result<DexFile, DexError> {
         let class_defs_size = LittleEndian::read_u32(&self.data[96..100]) as usize;
         let class_defs_off = LittleEndian::read_u32(&self.data[100..104]) as usize;
@@ -200,6 +226,11 @@ impl<'a> DexParser<'a> {
             cur += r;
             let (virtual_methods_size, r) = Self::read_uleb128(self.data, cur);
             cur += r;
+            let fields = static_fields_size as usize + instance_fields_size as usize;
+            let methods = direct_methods_size as usize + virtual_methods_size as usize;
+            if fields * 2 + methods * 3 > self.data.len().saturating_sub(cur) {
+                return Err(DexError::Truncated(cur));
+            }
 
             // Skip static fields (field_idx_diff, access_flags)
             for _ in 0..static_fields_size {
@@ -219,7 +250,11 @@ impl<'a> DexParser<'a> {
 
             // Parse direct methods and virtual methods
             let mut last_method_idx = 0usize;
-            for _ in 0..(direct_methods_size + virtual_methods_size) {
+            for i in 0..methods {
+                // The virtual list has its own delta-coded method index.
+                if i == direct_methods_size as usize {
+                    last_method_idx = 0;
+                }
                 let (diff, r1) = Self::read_uleb128(self.data, cur);
                 cur += r1;
                 let (access_flags, r2) = Self::read_uleb128(self.data, cur);
@@ -227,10 +262,19 @@ impl<'a> DexParser<'a> {
                 let (code_off, r3) = Self::read_uleb128(self.data, cur);
                 cur += r3;
 
-                last_method_idx += diff as usize;
+                let Some(next_idx) = last_method_idx.checked_add(diff as usize) else {
+                    break;
+                };
+                last_method_idx = next_idx;
 
                 if (access_flags & ACC_NATIVE) != 0 && last_method_idx < self.methods.len() {
-                    let (_, _, name_idx) = self.methods[last_method_idx];
+                    let (owner, proto, name_idx) = self.methods[last_method_idx];
+                    if owner != class_idx {
+                        continue;
+                    }
+                    let Some((signature, return_type)) = self.prototype(proto) else {
+                        continue;
+                    };
                     let method_name = if name_idx < self.strings.len() {
                         self.strings[name_idx].clone()
                     } else {
@@ -243,7 +287,8 @@ impl<'a> DexParser<'a> {
                     native_methods.push(DexNativeMethod {
                         class_name: clean_class_name.clone(),
                         method_name,
-                        return_type: "V".to_string(),
+                        return_type,
+                        signature,
                         is_static,
                         jni_symbol,
                     });
@@ -267,28 +312,30 @@ impl<'a> DexParser<'a> {
     /// Generates JNI standard C function symbol:
     /// e.g. "com.example.app.MainActivity" + "nativeInit" -> "Java_com_example_app_MainActivity_nativeInit"
     pub fn mangle_jni_symbol(class_name: &str, method_name: &str) -> String {
-        let mut s = String::from("Java_");
+        format!("Java_{}_{}", Self::escape_jni(class_name), Self::escape_jni(method_name))
+    }
 
-        for c in class_name.chars() {
-            match c {
-                '.' => s.push('_'),
-                '_' => s.push_str("_1"),
-                '$' => s.push_str("_00024"),
-                other => s.push(other),
+    fn escape_jni(value: &str) -> String {
+        let mut s = String::new();
+        for unit in value.encode_utf16() {
+            match char::from_u32(unit as u32) {
+                Some('.' | '/') => s.push('_'),
+                Some('_') => s.push_str("_1"),
+                Some(';') => s.push_str("_2"),
+                Some('[') => s.push_str("_3"),
+                Some(c) if c.is_ascii_alphanumeric() => s.push(c),
+                _ => s.push_str(&format!("_0{unit:04x}")),
             }
         }
-
-        s.push('_');
-
-        for c in method_name.chars() {
-            match c {
-                '_' => s.push_str("_1"),
-                '$' => s.push_str("_00024"),
-                other => s.push(other),
-            }
-        }
-
         s
+    }
+}
+
+impl DexNativeMethod {
+    pub fn long_jni_symbol(&self) -> String {
+        let args = self.signature.strip_prefix('(').and_then(|s| s.split_once(')'))
+            .map(|(args, _)| args).unwrap_or_default();
+        format!("{}__{}", self.jni_symbol, DexParser::escape_jni(args))
     }
 }
 
@@ -555,6 +602,12 @@ mod tests {
         assert!(parsed.classes.contains(&"com.walzer32.loader.Walzer32Engine".to_string()));
         assert_eq!(parsed.native_methods.len(), 1);
         assert_eq!(parsed.native_methods[0].method_name, "nativeInit");
+        assert_eq!(parsed.native_methods[0].signature, "(Ljava/lang/String;)I");
+        assert_eq!(parsed.native_methods[0].return_type, "I");
+        assert_eq!(
+            parsed.native_methods[0].long_jni_symbol(),
+            "Java_com_walzer32_loader_Walzer32Engine_nativeInit__Ljava_lang_String_2"
+        );
         assert_eq!(
             parsed.native_methods[0].jni_symbol,
             "Java_com_walzer32_loader_Walzer32Engine_nativeInit"
