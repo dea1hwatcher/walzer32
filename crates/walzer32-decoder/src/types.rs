@@ -581,6 +581,46 @@ pub enum Op {
         rm: Reg,
         rn: Reg,
     },
+    AtomicLoadAcquire {
+        rd: Reg,
+        rn: Reg,
+        size: u8, // 1, 2, or 4 bytes
+    },
+    AtomicStoreRelease {
+        rt: Reg,
+        rn: Reg,
+        size: u8, // 1, 2, or 4 bytes
+    },
+    AtomicLoadExV8 {
+        rd: Reg,
+        rd2: Option<Reg>,
+        rn: Reg,
+        size: u8, // 1, 2, 4, or 8 bytes
+        acquire: bool,
+    },
+    AtomicStoreExV8 {
+        rd: Reg,
+        rt: Reg,
+        rt2: Option<Reg>,
+        rn: Reg,
+        size: u8, // 1, 2, 4, or 8 bytes
+        release: bool,
+    },
+    Crc32 {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        size: u8, // 0=B, 1=H, 2=W
+        castagnoli: bool,
+    },
+    NeonNarrowAlu {
+        is_sub: bool,
+        round: bool,
+        size: u8, // 0=.i16->.i8, 1=.i32->.i16, 2=.i64->.i32
+        dst: u8,  // D-register index (0..31)
+        src1: u8, // even D-register index for Qn
+        src2: u8, // even D-register index for Qm
+    },
     Clrex,
     MemoryBarrier {
         is_data: bool,

@@ -2066,6 +2066,59 @@ impl A64Compiler {
                 asm.stxr_w(A64Reg::X12, rm_reg, A64Reg::X10);
                 store_guest_reg(asm, A64Reg::X12, *rd);
             }
+            Op::AtomicLoadAcquire { rd, rn, size } => {
+                let sz = match size { 1 => 0, 2 => 1, _ => 2 };
+                let rn_reg = load_guest_reg(asm, A64Reg::X9, *rn);
+                asm.add_x_uxtw(A64Reg::X10, A64Reg::X1, rn_reg);
+                asm.ldar(A64Reg::X11, A64Reg::X10, sz);
+                store_guest_reg(asm, A64Reg::X11, *rd);
+            }
+            Op::AtomicStoreRelease { rt, rn, size } => {
+                let sz = match size { 1 => 0, 2 => 1, _ => 2 };
+                let rn_reg = load_guest_reg(asm, A64Reg::X9, *rn);
+                asm.add_x_uxtw(A64Reg::X10, A64Reg::X1, rn_reg);
+                let rt_reg = load_guest_reg(asm, A64Reg::X11, *rt);
+                asm.stlr(rt_reg, A64Reg::X10, sz);
+            }
+            Op::AtomicLoadExV8 { rd, rd2, rn, size, acquire: _ } => {
+                let sz = match size { 1 => 0, 2 => 1, 8 => 3, _ => 2 };
+                let rn_reg = load_guest_reg(asm, A64Reg::X9, *rn);
+                asm.str_w_imm(rn_reg, A64Reg::X0, OFFSET_EXCLUSIVE as u32);
+                asm.add_x_uxtw(A64Reg::X10, A64Reg::X1, rn_reg);
+                asm.ldaxr(A64Reg::X11, A64Reg::X10, sz);
+                store_guest_reg(asm, A64Reg::X11, *rd);
+                if let Some(r2) = rd2 {
+                    asm.lsr_x_imm(A64Reg::X12, A64Reg::X11, 32);
+                    store_guest_reg(asm, A64Reg::X12, *r2);
+                }
+            }
+            Op::AtomicStoreExV8 { rd, rt, rt2, rn, size, release: _ } => {
+                let sz = match size { 1 => 0, 2 => 1, 8 => 3, _ => 2 };
+                let rn_reg = load_guest_reg(asm, A64Reg::X9, *rn);
+                asm.add_x_uxtw(A64Reg::X10, A64Reg::X1, rn_reg);
+                let rt_reg = load_guest_reg(asm, A64Reg::X11, *rt);
+                let val_reg = if *size == 8 {
+                    let rt2_reg = load_guest_reg(asm, A64Reg::X12, rt2.unwrap_or(Reg::R0));
+                    if rt_reg != A64Reg::X11 {
+                        asm.mov_w_reg(A64Reg::X11, rt_reg);
+                    }
+                    asm.bfi_x(A64Reg::X11, rt2_reg, 32, 32);
+                    A64Reg::X11
+                } else {
+                    rt_reg
+                };
+                asm.stlxr(A64Reg::X13, val_reg, A64Reg::X10, sz);
+                store_guest_reg(asm, A64Reg::X13, *rd);
+            }
+            Op::Crc32 { rd, rn, rm, size, castagnoli } => {
+                let rn_reg = load_guest_reg(asm, A64Reg::X9, *rn);
+                let rm_reg = load_guest_reg(asm, A64Reg::X10, *rm);
+                let dst_reg = pinned_reg(*rd).unwrap_or(A64Reg::X11);
+                asm.crc32(dst_reg, rn_reg, rm_reg, *size, *castagnoli);
+                if pinned_reg(*rd).is_none() {
+                    asm.str_w_imm(dst_reg, A64Reg::X0, (rd.index() * 4) as u32);
+                }
+            }
             Op::Clrex => {
                 asm.clrex();
                 asm.mov_imm32(A64Reg::X9, 0xFFFF_FFFF);
@@ -2355,6 +2408,24 @@ impl A64Compiler {
                 } else {
                     asm.str_d_imm(2, A64Reg::X0, dst_off);
                 }
+            }
+            Op::NeonNarrowAlu {
+                is_sub,
+                round,
+                size,
+                dst,
+                src1,
+                src2,
+            } => {
+                let src1_off = (OFFSET_VFP + (*src1 as usize) * 8) as u32;
+                let src2_off = (OFFSET_VFP + (*src2 as usize) * 8) as u32;
+                let dst_off = (OFFSET_VFP + (*dst as usize) * 8) as u32;
+                asm.add_x_imm(A64Reg::X9, A64Reg::X0, src1_off as u16);
+                asm.ldr_q_imm(0, A64Reg::X9, 0);
+                asm.add_x_imm(A64Reg::X10, A64Reg::X0, src2_off as u16);
+                asm.ldr_q_imm(1, A64Reg::X10, 0);
+                asm.neon_narrow_hn(2, 0, 1, *size, *is_sub, *round);
+                asm.str_d_imm(2, A64Reg::X0, dst_off);
             }
             Op::NeonLoadStore {
                 is_load,
@@ -3941,5 +4012,34 @@ mod tests {
             .collect();
         let body = &words[(PROLOGUE_BYTE_SIZE / 4)..];
         assert!(!body.contains(&orr_w11_w11_w12), "ARM MOV pc, Rm must not force Thumb bit in {body:08x?}");
+    }
+
+    #[test]
+    fn test_stlexd_does_not_clobber_pinned_rt_upper_bits() {
+        let mut block = IrBlock::new(GuestAddr::new(0x8000), true);
+        block.insts.push(ArmInst::new(
+            Cond::AL,
+            Op::AtomicStoreExV8 {
+                rd: Reg::R4,
+                rt: Reg::R0,       // pinned to X19
+                rt2: Some(Reg::R1), // pinned to X20
+                rn: Reg::R2,       // pinned to X21
+                size: 8,
+                release: true,
+            },
+            0xE8C2_01F4,
+        ));
+        block.exit = BlockExit::Direct(GuestAddr::new(0x8004));
+        let compiled = A64Compiler::compile(&block);
+        let words: Vec<u32> = compiled
+            .code_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let body = &words[(PROLOGUE_BYTE_SIZE / 4)..];
+        // bfi x11, x20, #32, #32 = 0xB360_7C00 | (20 << 5) | 11 = 0xB360_7E8B
+        assert!(body.contains(&0xB360_7E8B), "expected BFI X11, X20, #32, #32 in {body:08x?}");
+        // Must NOT contain bfi x19, x20, #32, #32 (0xB360_7E93)
+        assert!(!body.contains(&0xB360_7E93), "STLEXD must not mutate pinned X19 in {body:08x?}");
     }
 }

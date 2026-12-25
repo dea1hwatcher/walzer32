@@ -2,6 +2,11 @@ use thiserror::Error;
 use walzer32_core::{CpuState, Cpsr, GuestAddr, Memory, MemoryError, Reg};
 use walzer32_decoder::*;
 
+thread_local! {
+    static EXCL_VAL_HI: std::cell::RefCell<std::collections::HashMap<usize, u32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 #[derive(Error, Debug)]
 pub enum InterpError {
     #[error("Memory fault: {0}")]
@@ -1894,11 +1899,143 @@ impl Interpreter {
                     cpu.exclusive_addr = walzer32_core::INVALID_RESERVATION;
                     cpu.set_reg(rd, 1); // 1 indicates exclusive reservation failed
                 }
+                EXCL_VAL_HI.with(|m| { m.borrow_mut().remove(&thread_id); });
+                cpu.set_pc(next_pc);
+                Ok(StepResult::Continue)
+            }
+            Op::AtomicLoadAcquire { rd, rn, size } => {
+                let addr = GuestAddr::new(cpu.reg(rn));
+                let val = match size {
+                    1 => mem.read_u8(addr)? as u32,
+                    2 => mem.read_u16(addr)? as u32,
+                    _ => mem.read_u32(addr)?,
+                };
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                cpu.set_reg(rd, val);
+                cpu.set_pc(next_pc);
+                Ok(StepResult::Continue)
+            }
+            Op::AtomicStoreRelease { rt, rn, size } => {
+                let addr = GuestAddr::new(cpu.reg(rn));
+                let val = cpu.reg(rt);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                match size {
+                    1 => mem.write_u8(addr, val as u8)?,
+                    2 => mem.write_u16(addr, val as u16)?,
+                    _ => mem.write_u32(addr, val)?,
+                }
+                cpu.set_pc(next_pc);
+                Ok(StepResult::Continue)
+            }
+            Op::AtomicLoadExV8 { rd, rd2, rn, size, acquire } => {
+                let addr = GuestAddr::new(cpu.reg(rn));
+                let (lo, hi) = match size {
+                    1 => (mem.read_u8(addr)? as u32, 0),
+                    2 => (mem.read_u16(addr)? as u32, 0),
+                    8 => (mem.read_u32(addr)?, mem.read_u32(addr.add(4))?),
+                    _ => (mem.read_u32(addr)?, 0),
+                };
+                if acquire {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                }
+                let granule = addr.as_u32() & walzer32_core::RESERVATION_MASK;
+                cpu.exclusive_addr = granule;
+                cpu.exclusive_val = lo;
+                if size == 8 {
+                    let tid = cpu.thread_id as usize;
+                    EXCL_VAL_HI.with(|m| m.borrow_mut().insert(tid, hi));
+                }
+                walzer32_core::GlobalExclusiveMonitor::global().set_reservation(cpu.thread_id as usize, addr.as_u32());
+                cpu.set_reg(rd, lo);
+                if let Some(r2) = rd2 {
+                    cpu.set_reg(r2, hi);
+                }
+                cpu.set_pc(next_pc);
+                Ok(StepResult::Continue)
+            }
+            Op::AtomicStoreExV8 { rd, rt, rt2, rn, size, release } => {
+                let addr = cpu.reg(rn);
+                let thread_id = cpu.thread_id as usize;
+                let monitor = walzer32_core::GlobalExclusiveMonitor::global();
+                let mut ok = false;
+                if monitor.check_and_clear(thread_id, addr) {
+                    if release {
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    }
+                    let val_lo = cpu.reg(rt);
+                    let expected_lo = cpu.exclusive_val;
+                    match size {
+                        1 => {
+                            let aligned = GuestAddr::new(addr & !3);
+                            let shift = (addr & 3) * 8;
+                            let mask = 0xFFu32 << shift;
+                            let cur = mem.read_u32(aligned)?;
+                            if ((cur >> shift) & 0xFF) == (expected_lo & 0xFF) {
+                                let desired = (cur & !mask) | ((val_lo & 0xFF) << shift);
+                                ok = mem.atomic_cmpxchg_u32(aligned, cur, desired)? == cur;
+                            }
+                        }
+                        2 => {
+                            let aligned = GuestAddr::new(addr & !3);
+                            let shift = (addr & 2) * 8;
+                            let mask = 0xFFFFu32 << shift;
+                            let cur = mem.read_u32(aligned)?;
+                            if ((cur >> shift) & 0xFFFF) == (expected_lo & 0xFFFF) {
+                                let desired = (cur & !mask) | ((val_lo & 0xFFFF) << shift);
+                                ok = mem.atomic_cmpxchg_u32(aligned, cur, desired)? == cur;
+                            }
+                        }
+                        8 => {
+                            let expected_hi = EXCL_VAL_HI
+                                .with(|m| m.borrow_mut().remove(&thread_id))
+                                .unwrap_or(0);
+                            let expected64 = (expected_lo as u64) | ((expected_hi as u64) << 32);
+                            let val_hi = rt2.map(|r| cpu.reg(r)).unwrap_or(0);
+                            let new64 = (val_lo as u64) | ((val_hi as u64) << 32);
+                            ok = mem.atomic_cmpxchg_u64(GuestAddr::new(addr), expected64, new64)? == expected64;
+                        }
+                        _ => {
+                            ok = mem.atomic_cmpxchg_u32(GuestAddr::new(addr), expected_lo, val_lo)? == expected_lo;
+                        }
+                    }
+                    if ok {
+                        monitor.clear_all(addr);
+                    }
+                }
+                EXCL_VAL_HI.with(|m| { m.borrow_mut().remove(&thread_id); });
+                cpu.exclusive_addr = walzer32_core::INVALID_RESERVATION;
+                cpu.set_reg(rd, if ok { 0 } else { 1 });
+                cpu.set_pc(next_pc);
+                Ok(StepResult::Continue)
+            }
+            Op::Crc32 { rd, rn, rm, size, castagnoli } => {
+                let mut crc = cpu.reg(rn);
+                let data = cpu.reg(rm);
+                let poly = if castagnoli { 0x82F6_3B78u32 } else { 0xEDB8_8320u32 };
+                let nbytes = match size {
+                    0 => 1usize,
+                    1 => 2usize,
+                    _ => 4usize,
+                };
+                for byte_i in 0..nbytes {
+                    let b = (data >> (byte_i * 8)) & 0xFF;
+                    crc ^= b;
+                    for _ in 0..8 {
+                        if (crc & 1) != 0 {
+                            crc = (crc >> 1) ^ poly;
+                        } else {
+                            crc >>= 1;
+                        }
+                    }
+                }
+                cpu.set_reg(rd, crc);
                 cpu.set_pc(next_pc);
                 Ok(StepResult::Continue)
             }
             Op::Clrex => {
-                walzer32_core::GlobalExclusiveMonitor::global().clear_thread(cpu.thread_id as usize);
+                let tid = cpu.thread_id as usize;
+                walzer32_core::GlobalExclusiveMonitor::global().clear_thread(tid);
+                EXCL_VAL_HI.with(|m| { m.borrow_mut().remove(&tid); });
                 cpu.exclusive_addr = walzer32_core::INVALID_RESERVATION;
                 cpu.set_pc(next_pc);
                 Ok(StepResult::Continue)
@@ -2591,6 +2728,61 @@ impl Interpreter {
                         };
                         cpu.vfp[d_idx] = res;
                     }
+                }
+                cpu.set_pc(next_pc);
+                Ok(StepResult::Continue)
+            }
+            Op::NeonNarrowAlu {
+                is_sub,
+                round,
+                size,
+                dst,
+                src1,
+                src2,
+            } => {
+                let d_idx = dst as usize;
+                let s1_idx = src1 as usize;
+                let s2_idx = src2 as usize;
+                if d_idx < 32 && s1_idx + 1 < 32 && s2_idx + 1 < 32 {
+                    let n = (cpu.vfp[s1_idx] as u128) | ((cpu.vfp[s1_idx + 1] as u128) << 64);
+                    let m = (cpu.vfp[s2_idx] as u128) | ((cpu.vfp[s2_idx + 1] as u128) << 64);
+                    let mut out = 0u64;
+                    match size {
+                        0 => {
+                            for k in 0..8 {
+                                let a = (n >> (k * 16)) as u16;
+                                let b = (m >> (k * 16)) as u16;
+                                let mut w = if is_sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+                                if round {
+                                    w = w.wrapping_add(0x0080);
+                                }
+                                out |= ((w >> 8) as u64) << (k * 8);
+                            }
+                        }
+                        1 => {
+                            for k in 0..4 {
+                                let a = (n >> (k * 32)) as u32;
+                                let b = (m >> (k * 32)) as u32;
+                                let mut w = if is_sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+                                if round {
+                                    w = w.wrapping_add(0x8000);
+                                }
+                                out |= ((w >> 16) as u64) << (k * 16);
+                            }
+                        }
+                        _ => {
+                            for k in 0..2 {
+                                let a = (n >> (k * 64)) as u64;
+                                let b = (m >> (k * 64)) as u64;
+                                let mut w = if is_sub { a.wrapping_sub(b) } else { a.wrapping_add(b) };
+                                if round {
+                                    w = w.wrapping_add(0x8000_0000);
+                                }
+                                out |= ((w >> 32) as u64) << (k * 32);
+                            }
+                        }
+                    }
+                    cpu.vfp[d_idx] = out;
                 }
                 cpu.set_pc(next_pc);
                 Ok(StepResult::Continue)
@@ -4146,5 +4338,137 @@ mod tests {
         );
         assert!(!cpu.is_thumb(), "Thumb POP {{pc}} with bit[0]=0 switches to ARM");
         assert_eq!(cpu.pc(), GuestAddr::new(0x2000));
+    }
+
+    #[test]
+    fn test_asimd_high_half_narrowing_vectors() {
+        let run = |raw: u32, n: (u64, u64), m: (u64, u64)| -> u64 {
+            let mut cpu = CpuState::new();
+            let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x1000);
+            mem.write_u32(GuestAddr::new(0x1000), raw).unwrap();
+            cpu.vfp[0] = n.0;
+            cpu.vfp[1] = n.1;
+            cpu.vfp[2] = m.0;
+            cpu.vfp[3] = m.1;
+            cpu.set_pc(GuestAddr::new(0x1000));
+            Interpreter::step(&mut cpu, &mut mem).unwrap();
+            cpu.vfp[4]
+        };
+        let pack_u16 = |xs: [u16; 8]| -> (u64, u64) {
+            let mut lo = 0u64;
+            let mut hi = 0u64;
+            for i in 0..4 {
+                lo |= (xs[i] as u64) << (i * 16);
+                hi |= (xs[i + 4] as u64) << (i * 16);
+            }
+            (lo, hi)
+        };
+        let pack_u32 = |xs: [u32; 4]| -> (u64, u64) {
+            ((xs[0] as u64) | ((xs[1] as u64) << 32), (xs[2] as u64) | ((xs[3] as u64) << 32))
+        };
+        let enc = |round: u32, sz: u32, sub: u32| -> u32 {
+            // d4, q0(d0), q1(d2)
+            0xF280_4402 | (round << 24) | (sz << 20) | (sub << 9)
+        };
+
+        // .i16 -> .i8 (N=8)
+        let a16 = pack_u16([0x0000, 0x0080, 0x007f, 0x1234, 0x12c0, 0xff80, 0x8000, 0xabcd]);
+        let b16 = pack_u16([0x0000, 0x0000, 0x0000, 0x1111, 0x0000, 0x0000, 0x8001, 0x1111]);
+        assert_eq!(run(enc(0, 0, 0), a16, b16).to_le_bytes(), [0x00, 0x00, 0x00, 0x23, 0x12, 0xff, 0x00, 0xbc]);
+        assert_eq!(run(enc(1, 0, 0), a16, b16).to_le_bytes(), [0x00, 0x01, 0x00, 0x23, 0x13, 0x00, 0x00, 0xbd]);
+        assert_eq!(run(enc(0, 0, 1), a16, b16).to_le_bytes(), [0x00, 0x00, 0x00, 0x01, 0x12, 0xff, 0xff, 0x9a]);
+        assert_eq!(run(enc(1, 0, 1), a16, b16).to_le_bytes(), [0x00, 0x01, 0x00, 0x01, 0x13, 0x00, 0x00, 0x9b]);
+
+        // .i32 -> .i16 (N=16)
+        let a32 = pack_u32([0x00008000, 0x00007fff, 0x12345678, 0xffff8000]);
+        let b32 = pack_u32([0x00000000, 0x00010000, 0x11110000, 0x00000000]);
+        let check16 = |got: u64, want: [u16; 4]| {
+            let lanes = [got as u16, (got >> 16) as u16, (got >> 32) as u16, (got >> 48) as u16];
+            assert_eq!(lanes, want);
+        };
+        check16(run(enc(0, 1, 0), a32, b32), [0x0000, 0x0001, 0x2345, 0xffff]);
+        check16(run(enc(1, 1, 0), a32, b32), [0x0001, 0x0001, 0x2345, 0x0000]);
+        check16(run(enc(0, 1, 1), a32, b32), [0x0000, 0xffff, 0x0123, 0xffff]);
+        check16(run(enc(1, 1, 1), a32, b32), [0x0001, 0xffff, 0x0123, 0x0000]);
+
+        // .i64 -> .i32 (N=32)
+        let a64 = (0x0000_0000_8000_0000u64, 0xffff_ffff_8000_0000u64);
+        let b64 = (0x0000_0000_0000_0000u64, 0x0000_0001_0000_0000u64);
+        let check32 = |got: u64, want: [u32; 2]| assert_eq!([got as u32, (got >> 32) as u32], want);
+        check32(run(enc(0, 2, 0), a64, b64), [0x0000_0000, 0x0000_0000]);
+        check32(run(enc(1, 2, 0), a64, b64), [0x0000_0001, 0x0000_0001]);
+        check32(run(enc(0, 2, 1), a64, b64), [0x0000_0000, 0xffff_fffe]);
+        check32(run(enc(1, 2, 1), a64, b64), [0x0000_0001, 0xffff_ffff]);
+    }
+
+    #[test]
+    fn test_thumb32_armv8_atomics_and_crc32() {
+        let mut cpu = CpuState::new();
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x1000);
+        cpu.set_thumb(true);
+        cpu.set_reg(Reg::R0, 0x1800);
+        cpu.set_reg(Reg::R1, 0x55AA_1234);
+        cpu.set_reg(Reg::R2, 0xDEAD_BEEF);
+
+        // STLB r1, [r0]; LDAB r3, [r0]
+        mem.write_u16(GuestAddr::new(0x1000), 0xE8C0).unwrap();
+        mem.write_u16(GuestAddr::new(0x1002), 0x1F8F).unwrap();
+        mem.write_u16(GuestAddr::new(0x1004), 0xE8D0).unwrap();
+        mem.write_u16(GuestAddr::new(0x1006), 0x3F8F).unwrap();
+        // LDAEXD r4, r5, [r0]; STLEXD r6, r1, r2, [r0]
+        mem.write_u16(GuestAddr::new(0x1008), 0xE8D0).unwrap();
+        mem.write_u16(GuestAddr::new(0x100A), 0x45FF).unwrap();
+        mem.write_u16(GuestAddr::new(0x100C), 0xE8C0).unwrap();
+        mem.write_u16(GuestAddr::new(0x100E), 0x12F6).unwrap();
+
+        cpu.set_pc(GuestAddr::new(0x1000));
+        for _ in 0..4 {
+            Interpreter::step(&mut cpu, &mut mem).unwrap();
+        }
+        assert_eq!(cpu.reg(Reg::R3), 0x34);
+        assert_eq!(cpu.reg(Reg::R4), 0x34);
+        assert_eq!(cpu.reg(Reg::R5), 0);
+        assert_eq!(cpu.reg(Reg::R6), 0); // STLEXD succeeded
+        assert_eq!(mem.read_u32(GuestAddr::new(0x1800)).unwrap(), 0x55AA_1234);
+        assert_eq!(mem.read_u32(GuestAddr::new(0x1804)).unwrap(), 0xDEAD_BEEF);
+
+        // High-word change between LDAEXD and STLEXD must fail atomically without tearing low word,
+        // and EXCL_VAL_HI must be cleared after consumption.
+        cpu.set_pc(GuestAddr::new(0x1008));
+        Interpreter::step(&mut cpu, &mut mem).unwrap(); // LDAEXD r4, r5, [r0]
+        mem.write_u32(GuestAddr::new(0x1804), 0x1111_2222).unwrap(); // concurrent high-word update
+        cpu.set_reg(Reg::R1, 0xAAAA_BBBB);
+        cpu.set_reg(Reg::R2, 0xCCCC_DDDD);
+        cpu.set_pc(GuestAddr::new(0x100C));
+        Interpreter::step(&mut cpu, &mut mem).unwrap(); // STLEXD r6, r1, r2, [r0]
+        assert_eq!(cpu.reg(Reg::R6), 1);
+        assert_eq!(mem.read_u32(GuestAddr::new(0x1800)).unwrap(), 0x55AA_1234);
+        assert_eq!(mem.read_u32(GuestAddr::new(0x1804)).unwrap(), 0x1111_2222);
+        EXCL_VAL_HI.with(|m| assert!(!m.borrow().contains_key(&(cpu.thread_id as usize))));
+
+        // Verify Thumb-32 CRC32B (ISO) and CRC32CB (Castagnoli) against "123456789"
+        mem.write_u16(GuestAddr::new(0x1010), 0xFAC0).unwrap(); // CRC32B r0, r0, r1
+        mem.write_u16(GuestAddr::new(0x1012), 0xF081).unwrap();
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in b"123456789" {
+            cpu.set_reg(Reg::R0, crc);
+            cpu.set_reg(Reg::R1, b as u32);
+            cpu.set_pc(GuestAddr::new(0x1010));
+            Interpreter::step(&mut cpu, &mut mem).unwrap();
+            crc = cpu.reg(Reg::R0);
+        }
+        assert_eq!(!crc, 0xCBF4_3926);
+
+        mem.write_u16(GuestAddr::new(0x1014), 0xFAD0).unwrap(); // CRC32CB r0, r0, r1
+        mem.write_u16(GuestAddr::new(0x1016), 0xF081).unwrap();
+        let mut crcc = 0xFFFF_FFFFu32;
+        for &b in b"123456789" {
+            cpu.set_reg(Reg::R0, crcc);
+            cpu.set_reg(Reg::R1, b as u32);
+            cpu.set_pc(GuestAddr::new(0x1014));
+            Interpreter::step(&mut cpu, &mut mem).unwrap();
+            crcc = cpu.reg(Reg::R0);
+        }
+        assert_eq!(!crcc, 0xE306_9283);
     }
 }

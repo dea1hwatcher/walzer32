@@ -806,6 +806,36 @@ impl ArmDecoder {
             }
         }
 
+        // NEON high-half narrowing: VADDHN / VRADDHN / VSUBHN / VRSUBHN
+        // 1111 001U 1Dzz nnnn dddd 01o0 N0M0 mmmm (zz != 11, Vn/Vm even)
+        if (raw & 0xFE80_0DA0) == 0xF280_0400 {
+            let sz = ((raw >> 20) & 0x3) as u8;
+            let vn_lo = (raw >> 16) & 0xF;
+            let vm_lo = raw & 0xF;
+            if sz < 3 && (vn_lo & 1) == 0 && (vm_lo & 1) == 0 {
+                let round = ((raw >> 24) & 1) != 0;
+                let is_sub = ((raw >> 9) & 1) != 0;
+                let d_bit = (raw >> 22) & 1;
+                let n_bit = (raw >> 7) & 1;
+                let m_bit = (raw >> 5) & 1;
+                let dst = (((raw >> 12) & 0xF) | (d_bit << 4)) as u8;
+                let src1 = (vn_lo | (n_bit << 4)) as u8;
+                let src2 = (vm_lo | (m_bit << 4)) as u8;
+                return Some(ArmInst::new(
+                    Cond::AL,
+                    Op::NeonNarrowAlu {
+                        is_sub,
+                        round,
+                        size: sz,
+                        dst,
+                        src1,
+                        src2,
+                    },
+                    raw,
+                ));
+            }
+        }
+
         // NEON Element and Structure Load/Store (VLD1..4, VST1..4: 1111 0100 U D L 0 Rn, bit 20 == 0)
         if (raw & 0xFF10_0000) == 0xF400_0000 {
             let is_load = (raw & (1 << 21)) != 0;
@@ -3202,5 +3232,29 @@ mod tests {
             let inst = ArmDecoder::decode(raw);
             assert!(!matches!(inst.op, Op::Unknown(_)), "Failed to decode {}: 0x{:08x}", desc, raw);
         }
+    }
+
+    #[test]
+    fn test_decode_asimd_high_half_narrowing() {
+        // vaddhn.i16 d4, q0, q1 -> 0xF280_4402
+        assert_eq!(
+            ArmDecoder::decode(0xF280_4402).op,
+            Op::NeonNarrowAlu { is_sub: false, round: false, size: 0, dst: 4, src1: 0, src2: 2 }
+        );
+        // vraddhn.i32 d4, q0, q1 -> 0xF390_4402
+        assert_eq!(
+            ArmDecoder::decode(0xF390_4402).op,
+            Op::NeonNarrowAlu { is_sub: false, round: true, size: 1, dst: 4, src1: 0, src2: 2 }
+        );
+        // vsubhn.i64 d4, q0, q1 -> 0xF2A0_4602
+        assert_eq!(
+            ArmDecoder::decode(0xF2A0_4602).op,
+            Op::NeonNarrowAlu { is_sub: true, round: false, size: 2, dst: 4, src1: 0, src2: 2 }
+        );
+        // vrsubhn.i16 d4, q0, q1 -> 0xF380_4602
+        assert_eq!(
+            ArmDecoder::decode(0xF380_4602).op,
+            Op::NeonNarrowAlu { is_sub: true, round: true, size: 0, dst: 4, src1: 0, src2: 2 }
+        );
     }
 }

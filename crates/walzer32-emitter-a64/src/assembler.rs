@@ -1188,6 +1188,15 @@ impl A64Assembler {
         self.emit(inst);
     }
 
+    /// ADDHN / RADDHN / SUBHN / RSUBHN Vd.<8B|4H|2S>, Vn.<8H|4S|2D>, Vm.<8H|4S|2D>
+    pub fn neon_narrow_hn(&mut self, rd: u8, rn: u8, rm: u8, size: u8, is_sub: bool, round: bool) {
+        assert!(rd < 32 && rn < 32 && rm < 32 && size < 3);
+        let u = if round { 1 << 29 } else { 0 };
+        let op = if is_sub { 0x0E20_6000 } else { 0x0E20_4000 };
+        let inst = op | u | ((size as u32) << 22) | ((rm as u32) << 16) | ((rn as u32) << 5) | (rd as u32);
+        self.emit(inst);
+    }
+
     /// ABS Vd, Vn (Vector signed integer absolute value)
     pub fn neon_abs_int(&mut self, rd: u8, rn: u8, size: u8, is_quad: bool) {
         assert!(rd < 32 && rn < 32 && size < 4);
@@ -1876,6 +1885,51 @@ impl A64Assembler {
         self.emit(inst);
     }
 
+    /// LDAR{B,H,W} Rt, [Xn] (`size_code`: 0=B, 1=H, 2=W)
+    pub fn ldar(&mut self, rt: A64Reg, rn: A64Reg, size_code: u8) {
+        assert!(size_code <= 2);
+        let inst = ((size_code as u32) << 30) | 0x08DF_FC00 | (rn.index() << 5) | rt.index();
+        self.emit(inst);
+    }
+
+    /// STLR{B,H,W} Rt, [Xn] (`size_code`: 0=B, 1=H, 2=W)
+    pub fn stlr(&mut self, rt: A64Reg, rn: A64Reg, size_code: u8) {
+        assert!(size_code <= 2);
+        let inst = ((size_code as u32) << 30) | 0x089F_FC00 | (rn.index() << 5) | rt.index();
+        self.emit(inst);
+    }
+
+    /// LDAXR{B,H,W,X} Rt, [Xn] (`size_code`: 0=B, 1=H, 2=W, 3=X)
+    pub fn ldaxr(&mut self, rt: A64Reg, rn: A64Reg, size_code: u8) {
+        assert!(size_code <= 3);
+        let inst = ((size_code as u32) << 30) | 0x085F_FC00 | (rn.index() << 5) | rt.index();
+        self.emit(inst);
+    }
+
+    /// STLXR{B,H,W,X} Ws, Rt, [Xn] (`size_code`: 0=B, 1=H, 2=W, 3=X)
+    pub fn stlxr(&mut self, rs: A64Reg, rt: A64Reg, rn: A64Reg, size_code: u8) {
+        assert!(size_code <= 3);
+        let inst = ((size_code as u32) << 30)
+            | 0x0800_FC00
+            | (rs.index() << 16)
+            | (rn.index() << 5)
+            | rt.index();
+        self.emit(inst);
+    }
+
+    /// CRC32{B,H,W} / CRC32C{B,H,W} Wd, Wn, Wm (`size_code`: 0=B, 1=H, 2=W)
+    pub fn crc32(&mut self, rd: A64Reg, rn: A64Reg, rm: A64Reg, size_code: u8, castagnoli: bool) {
+        assert!(size_code <= 2);
+        let c = if castagnoli { 1 << 12 } else { 0 };
+        let inst = 0x1AC0_4000
+            | c
+            | ((size_code as u32) << 10)
+            | (rm.index() << 16)
+            | (rn.index() << 5)
+            | rd.index();
+        self.emit(inst);
+    }
+
     /// CLREX (Clear exclusive monitor reservation)
     pub fn clrex(&mut self) {
         self.emit(0xD503_3F5F);
@@ -2313,5 +2367,30 @@ mod tests {
         assert_eq!(asm.code[0], 0xEB0C_01DF);
         // csel_x: csel x15, x12, x14, gt -> 0x9A8E_C18F
         assert_eq!(asm.code[1], 0x9A8E_C18F);
+    }
+
+    #[test]
+    fn test_asm_narrow_hn_armv8_atomics_and_crc32() {
+        let mut asm = A64Assembler::new();
+        asm.neon_narrow_hn(2, 0, 1, 0, false, false); // addhn v2.8b, v0.8h, v1.8h
+        asm.neon_narrow_hn(2, 0, 1, 0, false, true);  // raddhn v2.8b, v0.8h, v1.8h
+        asm.neon_narrow_hn(2, 0, 1, 1, true, false);  // subhn v2.4h, v0.4s, v1.4s
+        asm.neon_narrow_hn(2, 0, 1, 2, true, true);   // rsubhn v2.2s, v0.2d, v1.2d
+        asm.ldar(A64Reg::X0, A64Reg::X1, 0);          // ldarb w0, [x1]
+        asm.stlr(A64Reg::X0, A64Reg::X1, 1);          // stlrh w0, [x1]
+        asm.ldaxr(A64Reg::X0, A64Reg::X1, 3);         // ldaxr x0, [x1]
+        asm.stlxr(A64Reg::X2, A64Reg::X0, A64Reg::X1, 2); // stlxr w2, w0, [x1]
+        asm.crc32(A64Reg::X0, A64Reg::X1, A64Reg::X2, 2, false); // crc32w w0, w1, w2
+        asm.crc32(A64Reg::X0, A64Reg::X1, A64Reg::X2, 0, true);  // crc32cb w0, w1, w2
+        assert_eq!(asm.code[0], 0x0E21_4002);
+        assert_eq!(asm.code[1], 0x2E21_4002);
+        assert_eq!(asm.code[2], 0x0E61_6002);
+        assert_eq!(asm.code[3], 0x2EA1_6002);
+        assert_eq!(asm.code[4], 0x08DF_FC20);
+        assert_eq!(asm.code[5], 0x489F_FC20);
+        assert_eq!(asm.code[6], 0xC85F_FC20);
+        assert_eq!(asm.code[7], 0x8802_FC20);
+        assert_eq!(asm.code[8], 0x1AC2_4820);
+        assert_eq!(asm.code[9], 0x1AC2_5020);
     }
 }

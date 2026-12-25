@@ -1170,6 +1170,51 @@ impl ThumbDecoder {
             return ArmInst::new(Cond::AL, Op::TableBranch { is_halfword, rn, rm }, raw);
         }
 
+        // Thumb-32 ARMv8 Load-Acquire / Load-Acquire Exclusive: 0xE8D_
+        if (hw1 & 0xFFF0) == 0xE8D0 {
+            let rn = Reg::from_u8((hw1 & 0xF) as u8).unwrap_or(Reg::R0);
+            let rt = Reg::from_u8(((hw2 >> 12) & 0xF) as u8).unwrap_or(Reg::R0);
+            let rt2 = Reg::from_u8(((hw2 >> 8) & 0xF) as u8).unwrap_or(Reg::R0);
+            match hw2 & 0x0FFF {
+                0x0F8F => return ArmInst::new(Cond::AL, Op::AtomicLoadAcquire { rd: rt, rn, size: 1 }, raw), // LDAB
+                0x0F9F => return ArmInst::new(Cond::AL, Op::AtomicLoadAcquire { rd: rt, rn, size: 2 }, raw), // LDAH
+                0x0FAF => return ArmInst::new(Cond::AL, Op::AtomicLoadAcquire { rd: rt, rn, size: 4 }, raw), // LDA
+                0x0FCF => return ArmInst::new(Cond::AL, Op::AtomicLoadExV8 { rd: rt, rd2: None, rn, size: 1, acquire: true }, raw), // LDAEXB
+                0x0FDF => return ArmInst::new(Cond::AL, Op::AtomicLoadExV8 { rd: rt, rd2: None, rn, size: 2, acquire: true }, raw), // LDAEXH
+                0x0FEF => return ArmInst::new(Cond::AL, Op::AtomicLoadExV8 { rd: rt, rd2: None, rn, size: 4, acquire: true }, raw), // LDAEX
+                v if (v & 0x00FF) == 0x00FF => {
+                    return ArmInst::new(Cond::AL, Op::AtomicLoadExV8 { rd: rt, rd2: Some(rt2), rn, size: 8, acquire: true }, raw); // LDAEXD
+                }
+                _ => {}
+            }
+        }
+
+        // Thumb-32 ARMv8 Store-Release / Store-Release Exclusive: 0xE8C_
+        if (hw1 & 0xFFF0) == 0xE8C0 {
+            let rn = Reg::from_u8((hw1 & 0xF) as u8).unwrap_or(Reg::R0);
+            let rt = Reg::from_u8(((hw2 >> 12) & 0xF) as u8).unwrap_or(Reg::R0);
+            let rt2 = Reg::from_u8(((hw2 >> 8) & 0xF) as u8).unwrap_or(Reg::R0);
+            let rd = Reg::from_u8((hw2 & 0xF) as u8).unwrap_or(Reg::R0);
+            match hw2 & 0x0FFF {
+                0x0F8F => return ArmInst::new(Cond::AL, Op::AtomicStoreRelease { rt, rn, size: 1 }, raw), // STLB
+                0x0F9F => return ArmInst::new(Cond::AL, Op::AtomicStoreRelease { rt, rn, size: 2 }, raw), // STLH
+                0x0FAF => return ArmInst::new(Cond::AL, Op::AtomicStoreRelease { rt, rn, size: 4 }, raw), // STL
+                v if (v & 0x0FF0) == 0x0FC0 => {
+                    return ArmInst::new(Cond::AL, Op::AtomicStoreExV8 { rd, rt, rt2: None, rn, size: 1, release: true }, raw); // STLEXB
+                }
+                v if (v & 0x0FF0) == 0x0FD0 => {
+                    return ArmInst::new(Cond::AL, Op::AtomicStoreExV8 { rd, rt, rt2: None, rn, size: 2, release: true }, raw); // STLEXH
+                }
+                v if (v & 0x0FF0) == 0x0FE0 => {
+                    return ArmInst::new(Cond::AL, Op::AtomicStoreExV8 { rd, rt, rt2: None, rn, size: 4, release: true }, raw); // STLEX
+                }
+                v if (v & 0x00F0) == 0x00F0 => {
+                    return ArmInst::new(Cond::AL, Op::AtomicStoreExV8 { rd, rt, rt2: Some(rt2), rn, size: 8, release: true }, raw); // STLEXD
+                }
+                _ => {}
+            }
+        }
+
         // Thumb-32 LDREX: 1110 1000 0101 Rn | Rt 1111 imm8
         if (hw1 & 0xFFF0) == 0xE850 && (hw2 & 0x0F00) == 0x0F00 {
             let rn = Reg::from_u8((hw1 & 0xF) as u8).unwrap_or(Reg::R0);
@@ -1450,6 +1495,18 @@ impl ThumbDecoder {
             let rm = Reg::from_u8((hw1 & 0xF) as u8).unwrap_or(Reg::R0);
             let rd = Reg::from_u8(((hw2 >> 8) & 0xF) as u8).unwrap_or(Reg::R0);
             return ArmInst::new(Cond::AL, Op::Clz { rd, rm }, raw);
+        }
+
+        // Thumb-32 ARMv8 CRC32 / CRC32C: 1111 1010 110C nnnn | 1111 dddd 10zz mmmm
+        if ((hw1 & 0xFFF0) == 0xFAC0 || (hw1 & 0xFFF0) == 0xFAD0) && (hw2 & 0xF0C0) == 0xF080 {
+            let sz = ((hw2 >> 4) & 0x3) as u8;
+            if sz < 3 {
+                let castagnoli = (hw1 & 0x0010) != 0;
+                let rn = Reg::from_u8((hw1 & 0xF) as u8).unwrap_or(Reg::R0);
+                let rd = Reg::from_u8(((hw2 >> 8) & 0xF) as u8).unwrap_or(Reg::R0);
+                let rm = Reg::from_u8((hw2 & 0xF) as u8).unwrap_or(Reg::R0);
+                return ArmInst::new(Cond::AL, Op::Crc32 { rd, rn, rm, size: sz, castagnoli }, raw);
+            }
         }
 
         // Thumb-32 Parallel Arithmetic (SADD8, SSUB8, SADD16, SSUB16, SASX, SSAX, U..., Q..., SH..., UH...)
@@ -3123,5 +3180,49 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_decode_thumb32_armv8_atomics_and_crc32() {
+        assert_eq!(
+            ThumbDecoder::decode(0xE8D1, Some(0x2F8F)).0.op,
+            Op::AtomicLoadAcquire { rd: Reg::R2, rn: Reg::R1, size: 1 }
+        );
+        assert_eq!(
+            ThumbDecoder::decode(0xE8D1, Some(0x2F9F)).0.op,
+            Op::AtomicLoadAcquire { rd: Reg::R2, rn: Reg::R1, size: 2 }
+        );
+        assert_eq!(
+            ThumbDecoder::decode(0xE8C1, Some(0x2F8F)).0.op,
+            Op::AtomicStoreRelease { rt: Reg::R2, rn: Reg::R1, size: 1 }
+        );
+        assert_eq!(
+            ThumbDecoder::decode(0xE8C1, Some(0x2F9F)).0.op,
+            Op::AtomicStoreRelease { rt: Reg::R2, rn: Reg::R1, size: 2 }
+        );
+        assert_eq!(
+            ThumbDecoder::decode(0xE8D1, Some(0x2FEF)).0.op,
+            Op::AtomicLoadExV8 { rd: Reg::R2, rd2: None, rn: Reg::R1, size: 4, acquire: true }
+        );
+        assert_eq!(
+            ThumbDecoder::decode(0xE8D1, Some(0x23FF)).0.op,
+            Op::AtomicLoadExV8 { rd: Reg::R2, rd2: Some(Reg::R3), rn: Reg::R1, size: 8, acquire: true }
+        );
+        assert_eq!(
+            ThumbDecoder::decode(0xE8C1, Some(0x2FE0)).0.op,
+            Op::AtomicStoreExV8 { rd: Reg::R0, rt: Reg::R2, rt2: None, rn: Reg::R1, size: 4, release: true }
+        );
+        assert_eq!(
+            ThumbDecoder::decode(0xE8C1, Some(0x23F0)).0.op,
+            Op::AtomicStoreExV8 { rd: Reg::R0, rt: Reg::R2, rt2: Some(Reg::R3), rn: Reg::R1, size: 8, release: true }
+        );
+        assert_eq!(
+            ThumbDecoder::decode(0xFAC1, Some(0xF0A2)).0.op,
+            Op::Crc32 { rd: Reg::R0, rn: Reg::R1, rm: Reg::R2, size: 2, castagnoli: false }
+        );
+        assert_eq!(
+            ThumbDecoder::decode(0xFAD1, Some(0xF082)).0.op,
+            Op::Crc32 { rd: Reg::R0, rn: Reg::R1, rm: Reg::R2, size: 0, castagnoli: true }
+        );
     }
 }
