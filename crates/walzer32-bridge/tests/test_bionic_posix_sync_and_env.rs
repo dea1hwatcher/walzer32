@@ -227,4 +227,173 @@ fn test_getenv_and_setenv() {
     );
     let p_custom_ow = call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Getenv, &[custom_name_ptr.as_u32()]);
     assert_eq!(read_cstr(&mem, GuestAddr::new(p_custom_ow)), "/should_not_overwrite");
+
+    // Verify `environ` data symbol exposes a NULL-terminated array of KEY=VALUE strings
+    let environ_sym = walzer32_elf::loader::SymbolResolver::resolve(&bridge, "environ")
+        .expect("environ symbol must exist");
+    let vec_ptr = GuestAddr::new(mem.read_u32(environ_sym).unwrap());
+    assert_ne!(vec_ptr.as_u32(), 0);
+    let mut found_custom = false;
+    let mut idx = 0u32;
+    loop {
+        let entry_ptr = mem.read_u32(vec_ptr.add(idx * 4)).unwrap();
+        if entry_ptr == 0 {
+            break;
+        }
+        let entry = read_cstr(&mem, GuestAddr::new(entry_ptr));
+        if entry == "CUSTOM_APP_CACHE=/should_not_overwrite" {
+            found_custom = true;
+        }
+        idx += 1;
+        assert!(idx < 64, "environ must be NULL-terminated");
+    }
+    assert!(found_custom, "CUSTOM_APP_CACHE must appear in environ");
+
+    // Invalid names rejected with -1
+    let bad_name = GuestAddr::new(0x1008_0150);
+    write_cstr(&mut mem, bad_name, "BAD=NAME");
+    assert_eq!(
+        call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Setenv, &[bad_name.as_u32(), custom_val2_ptr.as_u32(), 1]),
+        u32::MAX
+    );
+    assert_eq!(
+        call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Unsetenv, &[bad_name.as_u32()]),
+        u32::MAX
+    );
+
+    // unsetenv removes from getenv and environ, while old pointer remains readable
+    assert_eq!(
+        call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Unsetenv, &[custom_name_ptr.as_u32()]),
+        0
+    );
+    assert_eq!(
+        call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Getenv, &[custom_name_ptr.as_u32()]),
+        0
+    );
+    assert_eq!(read_cstr(&mem, GuestAddr::new(p_custom_ow)), "/should_not_overwrite");
+}
+
+#[test]
+fn test_div_sret_and_phase1_libc_fortify() {
+    let (mut mem, mut bridge, mut cpu) = setup_test_env();
+    let write_cstr = |mem: &mut FlatMemory, addr: GuestAddr, s: &str| {
+        let b = s.as_bytes();
+        mem.write_bytes(addr, b).unwrap();
+        mem.write_u8(addr.add(b.len() as u32), 0).unwrap();
+    };
+    let read_cstr = |mem: &FlatMemory, addr: GuestAddr| -> String {
+        let mut bytes = Vec::new();
+        let mut cur = addr;
+        loop {
+            let b = mem.read_u8(cur).unwrap();
+            if b == 0 {
+                break;
+            }
+            bytes.push(b);
+            cur = cur.add(1);
+        }
+        String::from_utf8(bytes).unwrap()
+    };
+
+    // div: AAPCS32 hidden sret pointer in r0
+    let div_out = GuestAddr::new(0x1008_0200);
+    let r = call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Div, &[div_out.as_u32(), (-17i32) as u32, 5]);
+    assert_eq!(r, div_out.as_u32());
+    assert_eq!(mem.read_u32(div_out).unwrap() as i32, -3);
+    assert_eq!(mem.read_u32(div_out.add(4)).unwrap() as i32, -2);
+    // Undefined C division (i32::MIN / -1 and / 0) must not panic
+    call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Div, &[div_out.as_u32(), i32::MIN as u32, (-1i32) as u32]);
+    call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Div, &[div_out.as_u32(), 42, 0]);
+
+    // strsep
+    let sep_buf = GuestAddr::new(0x1008_0240);
+    let sep_ptr_slot = GuestAddr::new(0x1008_0260);
+    let delim = GuestAddr::new(0x1008_0270);
+    write_cstr(&mut mem, sep_buf, "a,b,c");
+    write_cstr(&mut mem, delim, ",");
+    mem.write_u32(sep_ptr_slot, sep_buf.as_u32()).unwrap();
+    let t1 = call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Strsep, &[sep_ptr_slot.as_u32(), delim.as_u32()]);
+    let t2 = call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Strsep, &[sep_ptr_slot.as_u32(), delim.as_u32()]);
+    let t3 = call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Strsep, &[sep_ptr_slot.as_u32(), delim.as_u32()]);
+    let t4 = call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Strsep, &[sep_ptr_slot.as_u32(), delim.as_u32()]);
+    assert_eq!(read_cstr(&mem, GuestAddr::new(t1)), "a");
+    assert_eq!(read_cstr(&mem, GuestAddr::new(t2)), "b");
+    assert_eq!(read_cstr(&mem, GuestAddr::new(t3)), "c");
+    assert_eq!(t4, 0);
+
+    // strlcpy / strlcat
+    let dst = GuestAddr::new(0x1008_0300);
+    let src = GuestAddr::new(0x1008_0320);
+    write_cstr(&mut mem, src, "hello_world");
+    let full = call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Strlcpy, &[dst.as_u32(), src.as_u32(), 6]);
+    assert_eq!(full, 11);
+    assert_eq!(read_cstr(&mem, dst), "hello");
+    write_cstr(&mut mem, src, "_12345");
+    let cat_len = call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Strlcat, &[dst.as_u32(), src.as_u32(), 9]);
+    assert_eq!(cat_len, 11);
+    assert_eq!(read_cstr(&mem, dst), "hello_12");
+
+    // realpath
+    let rp_in = GuestAddr::new(0x1008_0340);
+    let rp_out = GuestAddr::new(0x1008_0380);
+    write_cstr(&mut mem, rp_in, "/data//local/./tmp/../app");
+    let rp = call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Realpath, &[rp_in.as_u32(), rp_out.as_u32()]);
+    assert_eq!(rp, rp_out.as_u32());
+    assert_eq!(read_cstr(&mem, rp_out), "/data/local/app");
+
+    // getauxval, execv (ENOSYS=38), waitpid (ECHILD=10)
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Getauxval, &[6]), 4096);
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Execv, &[0, 0]), u32::MAX);
+    assert_eq!(mem.read_u32(bridge.stub_base.add(0x3820)).unwrap(), 38);
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::Waitpid, &[0, 0, 0]), u32::MAX);
+    assert_eq!(mem.read_u32(bridge.stub_base.add(0x3820)).unwrap(), 10);
+
+    // Fortify checks catch overflow
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::StrlenChk, &[dst.as_u32(), 20]), 8);
+    assert!(!bridge.stack_chk_failed);
+    call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::StrcpyChk, &[dst.as_u32(), src.as_u32(), 3]);
+    assert!(bridge.stack_chk_failed);
+}
+
+#[test]
+fn test_posix_timer_lifecycle_and_rt_signal_delivery() {
+    let (mut mem, mut bridge, mut cpu) = setup_test_env();
+
+    // Invalid clockid rejected with EINVAL (22)
+    let tid_out = GuestAddr::new(0x1008_0400);
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::TimerCreate, &[99, 0, tid_out.as_u32()]), u32::MAX);
+    assert_eq!(mem.read_u32(bridge.stub_base.add(0x3820)).unwrap(), 22);
+
+    // Valid timer targeting RT signal 34 with value 777
+    let sev = GuestAddr::new(0x1008_0410);
+    mem.write_u32(sev, 777).unwrap(); // sigev_value
+    mem.write_u32(sev.add(4), 34).unwrap(); // sigev_signo
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::TimerCreate, &[1, sev.as_u32(), tid_out.as_u32()]), 0);
+    let tid = mem.read_u32(tid_out).unwrap();
+
+    // Invalid tv_nsec rejected with EINVAL
+    let bad_spec = GuestAddr::new(0x1008_0420);
+    mem.write_u32(bad_spec, 0).unwrap();
+    mem.write_u32(bad_spec.add(4), 0).unwrap();
+    mem.write_u32(bad_spec.add(8), 0).unwrap();
+    mem.write_u32(bad_spec.add(12), 1_000_000_000).unwrap();
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::TimerSettime, &[tid, 0, bad_spec.as_u32(), 0]), u32::MAX);
+    assert_eq!(mem.read_u32(bridge.stub_base.add(0x3820)).unwrap(), 22);
+
+    // Arm 5 ms periodic timer (5 ms interval, 5 ms initial)
+    let spec = GuestAddr::new(0x1008_0440);
+    mem.write_u32(spec, 0).unwrap();
+    mem.write_u32(spec.add(4), 5_000_000).unwrap();
+    mem.write_u32(spec.add(8), 0).unwrap();
+    mem.write_u32(spec.add(12), 5_000_000).unwrap();
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::TimerSettime, &[tid, 0, spec.as_u32(), 0]), 0);
+
+    std::thread::sleep(std::time::Duration::from_millis(18));
+    let cur = GuestAddr::new(0x1008_0460);
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::TimerGettime, &[tid, cur.as_u32()]), 0);
+    assert_eq!(bridge.signal_state.dequeue_pending_signal(!0u64), Some((34, 777)));
+    assert!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::TimerGetoverrun, &[tid]) >= 1);
+
+    // Delete cleanly
+    assert_eq!(call_bionic(&mut mem, &mut bridge, &mut cpu, BionicFuncId::TimerDelete, &[tid]), 0);
 }

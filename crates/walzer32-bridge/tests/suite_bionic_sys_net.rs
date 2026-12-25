@@ -1,0 +1,20 @@
+// Consolidated integration test runner (avoids per-file link overhead).
+#[path = "test_bionic_atomic_and_socket.rs"] mod test_bionic_atomic_and_socket;
+#[path = "test_bionic_creds_caps.rs"] mod test_bionic_creds_caps;
+#[path = "test_bionic_dup_fcntl_net.rs"] mod test_bionic_dup_fcntl_net;
+#[path = "test_bionic_eventfd_aio.rs"] mod test_bionic_eventfd_aio;
+#[path = "test_bionic_fs_ext.rs"] mod test_bionic_fs_ext;
+#[path = "test_bionic_inotify_signalfd.rs"] mod test_bionic_inotify_signalfd;
+#[path = "test_bionic_itimer_timerfd.rs"] mod test_bionic_itimer_timerfd;
+#[path = "test_bionic_mmap.rs"] mod test_bionic_mmap;
+#[path = "test_bionic_net_ext.rs"] mod test_bionic_net_ext;
+#[path = "test_bionic_pipe_alloc_barrier.rs"] mod test_bionic_pipe_alloc_barrier;
+#[path = "test_bionic_pwd_grp.rs"] mod test_bionic_pwd_grp;
+#[path = "test_bionic_rlimit_sysinfo.rs"] mod test_bionic_rlimit_sysinfo;
+#[path = "test_bionic_sched_affinity.rs"] mod test_bionic_sched_affinity;
+#[path = "test_bionic_signals.rs"] mod test_bionic_signals;
+#[path = "test_bionic_signals_pthread_ext.rs"] mod test_bionic_signals_pthread_ext;
+#[path = "test_bionic_timer_sig.rs"] mod test_bionic_timer_sig;
+#[path = "test_bionic_tty_ioctl.rs"] mod test_bionic_tty_ioctl;
+#[path = "test_bionic_vfs_posix.rs"] mod test_bionic_vfs_posix;
+#[path = "test_bionic_xattr.rs"] mod test_bionic_xattr;

@@ -11,13 +11,13 @@ use walzer32_rt::DbtEngine;
 
 fn setup() -> (DbtEngine<FlatMemory>, BionicBridge, JniBridge) {
     let mut mem = FlatMemory::new(GuestAddr::new(0x7000_0000), 0x200_000);
-    let mut bionic = BionicBridge::new(
+    let bionic = BionicBridge::new(
         GuestAddr::new(0x7000_0000),
         GuestAddr::new(0x7010_0000),
         0x100_000,
     );
     bionic.install_stubs(&mut mem).unwrap();
-    let mut jni = JniBridge::new(GuestAddr::new(0x7005_0000));
+    let jni = JniBridge::new(GuestAddr::new(0x7005_0000));
     jni.install(&mut mem).unwrap();
     (DbtEngine::new(mem), bionic, jni)
 }

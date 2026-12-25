@@ -297,3 +297,63 @@ fn test_jni_primitive_array_regions_and_exceptions() {
     jni.handle_svc(JNI_SVC_MAGIC | jni_idx::EXCEPTION_CHECK, &mut cpu, &mut mem).unwrap();
     assert_eq!(cpu.reg(Reg::R0), 0);
 }
+
+#[test]
+fn test_jni_field_id_cache_and_string_chars() {
+    let (mut mem, mut cpu, mut jni) = setup_bridge_and_cpu();
+
+    let name_addr = GuestAddr::new(0x7005_0000);
+    let sig_int = GuestAddr::new(0x7005_0020);
+    let sig_obj = GuestAddr::new(0x7005_0040);
+    mem.write_bytes(name_addr, b"value\0").unwrap();
+    mem.write_bytes(sig_int, b"I\0").unwrap();
+    mem.write_bytes(sig_obj, b"Ljava/lang/Object;\0").unwrap();
+
+    // Repeated lookup reuses exact same jfieldID
+    cpu.set_reg(Reg::R0, jni.env_ptr.as_u32());
+    cpu.set_reg(Reg::R1, 10);
+    cpu.set_reg(Reg::R2, name_addr.as_u32());
+    cpu.set_reg(Reg::R3, sig_int.as_u32());
+    jni.handle_svc(JNI_SVC_MAGIC | jni_idx::GET_FIELD_ID, &mut cpu, &mut mem).unwrap();
+    let f_int_1 = cpu.reg(Reg::R0);
+    jni.handle_svc(JNI_SVC_MAGIC | jni_idx::GET_FIELD_ID, &mut cpu, &mut mem).unwrap();
+    let f_int_2 = cpu.reg(Reg::R0);
+    assert_eq!(f_int_1, f_int_2);
+
+    // Different signature / static flag get distinct IDs
+    cpu.set_reg(Reg::R3, sig_obj.as_u32());
+    jni.handle_svc(JNI_SVC_MAGIC | jni_idx::GET_FIELD_ID, &mut cpu, &mut mem).unwrap();
+    let f_obj = cpu.reg(Reg::R0);
+    assert_ne!(f_int_1, f_obj);
+
+    cpu.set_reg(Reg::R3, sig_int.as_u32());
+    jni.handle_svc(JNI_SVC_MAGIC | jni_idx::GET_STATIC_FIELD_ID, &mut cpu, &mut mem).unwrap();
+    let f_static_int = cpu.reg(Reg::R0);
+    assert_ne!(f_int_1, f_static_int);
+
+    // GetStringChars(null) returns NULL (0)
+    let is_copy = GuestAddr::new(0x7005_0080);
+    cpu.set_reg(Reg::R1, 0);
+    cpu.set_reg(Reg::R2, is_copy.as_u32());
+    jni.handle_svc(JNI_SVC_MAGIC | jni_idx::GET_STRING_CHARS, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+
+    // GetStringChars returns NUL-terminated UTF-16LE including surrogate pair for U+1F600
+    let s_handle = jni.intern_string("A\u{1F600}".to_string());
+    cpu.set_reg(Reg::R1, s_handle);
+    cpu.set_reg(Reg::R2, is_copy.as_u32());
+    jni.handle_svc(JNI_SVC_MAGIC | jni_idx::GET_STRING_CHARS, &mut cpu, &mut mem).unwrap();
+    let ptr = GuestAddr::new(cpu.reg(Reg::R0));
+    assert_ne!(ptr.as_u32(), 0);
+    assert_eq!(mem.read_u16(ptr).unwrap(), b'A' as u16);
+    assert_eq!(mem.read_u16(ptr.add(2)).unwrap(), 0xD83D);
+    assert_eq!(mem.read_u16(ptr.add(4)).unwrap(), 0xDE00);
+    assert_eq!(mem.read_u16(ptr.add(6)).unwrap(), 0);
+    assert_eq!(mem.read_u8(is_copy).unwrap(), 1);
+
+    // ReleaseStringChars is a safe no-op returning 0
+    cpu.set_reg(Reg::R1, s_handle);
+    cpu.set_reg(Reg::R2, ptr.as_u32());
+    jni.handle_svc(JNI_SVC_MAGIC | jni_idx::RELEASE_STRING_CHARS, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+}

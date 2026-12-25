@@ -231,11 +231,12 @@ fn test_epoll_full_lifecycle() {
     assert_ne!(epfd, 0);
     assert!(bridge.epoll_fds.contains_key(&epfd));
 
-    // 2. epoll_ctl(epfd, EPOLL_CTL_ADD = 1, fd = 55, event)
+    // 2. epoll_ctl(epfd, EPOLL_CTL_ADD = 1, fd = 55, event) — ARM32 16-byte epoll_event
     let ev_in = scratch(0x400);
     mem.write_u32(ev_in, 1).unwrap(); // EPOLLIN = 1
-    mem.write_u32(ev_in.add(4), 0x9ABC_DEF0).unwrap(); // data low
-    mem.write_u32(ev_in.add(8), 0x1234_5678).unwrap(); // data high
+    mem.write_u32(ev_in.add(4), 0).unwrap(); // padding
+    mem.write_u32(ev_in.add(8), 0x9ABC_DEF0).unwrap(); // data low @ +8
+    mem.write_u32(ev_in.add(12), 0x1234_5678).unwrap(); // data high @ +12
 
     cpu.set_reg(Reg::R0, epfd);
     cpu.set_reg(Reg::R1, 1); // ADD
@@ -244,28 +245,56 @@ fn test_epoll_full_lifecycle() {
     call_bionic(&mut bridge, BionicFuncId::EpollCtl, &mut cpu, &mut mem).unwrap();
     assert_eq!(cpu.reg(Reg::R0), 0);
 
+    // Also add a second fd to confirm 16-byte stride on output
+    let ev_in2 = scratch(0x420);
+    mem.write_u32(ev_in2, 1).unwrap();
+    mem.write_u32(ev_in2.add(4), 0xAAAA_AAAA).unwrap(); // garbage pad ignored
+    mem.write_u32(ev_in2.add(8), 0xDEAD_BEEF).unwrap();
+    mem.write_u32(ev_in2.add(12), 0xCAFE_BABE).unwrap();
+    cpu.set_reg(Reg::R0, epfd);
+    cpu.set_reg(Reg::R1, 1);
+    cpu.set_reg(Reg::R2, 56);
+    cpu.set_reg(Reg::R3, ev_in2.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::EpollCtl, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+
     // 3. epoll_wait(epfd, events_out, maxevents = 4, timeout = 0)
     let ev_out = scratch(0x450);
+    mem.write_u32(ev_out.add(4), 0xFFFF_FFFF).unwrap(); // ensure pad zeroed
     cpu.set_reg(Reg::R0, epfd);
     cpu.set_reg(Reg::R1, ev_out.as_u32());
     cpu.set_reg(Reg::R2, 4);
     cpu.set_reg(Reg::R3, 0);
     call_bionic(&mut bridge, BionicFuncId::EpollWait, &mut cpu, &mut mem).unwrap();
     let count = cpu.reg(Reg::R0);
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
 
     let out_ev = mem.read_u32(ev_out).unwrap();
-    let out_data_low = mem.read_u32(ev_out.add(4)).unwrap();
-    let out_data_high = mem.read_u32(ev_out.add(8)).unwrap();
+    let out_pad = mem.read_u32(ev_out.add(4)).unwrap();
+    let out_data_low = mem.read_u32(ev_out.add(8)).unwrap();
+    let out_data_high = mem.read_u32(ev_out.add(12)).unwrap();
 
     assert_eq!(out_ev, 1);
+    assert_eq!(out_pad, 0);
     assert_eq!(out_data_low, 0x9ABC_DEF0);
     assert_eq!(out_data_high, 0x1234_5678);
 
-    // 4. epoll_ctl(epfd, EPOLL_CTL_DEL = 2, fd = 55, NULL)
+    // Second slot at +16
+    assert_eq!(mem.read_u32(ev_out.add(16)).unwrap(), 1);
+    assert_eq!(mem.read_u32(ev_out.add(20)).unwrap(), 0);
+    assert_eq!(mem.read_u32(ev_out.add(24)).unwrap(), 0xDEAD_BEEF);
+    assert_eq!(mem.read_u32(ev_out.add(28)).unwrap(), 0xCAFE_BABE);
+
+    // 4. epoll_ctl(epfd, EPOLL_CTL_DEL = 2, fd = 55/56, NULL)
     cpu.set_reg(Reg::R0, epfd);
     cpu.set_reg(Reg::R1, 2); // DEL
     cpu.set_reg(Reg::R2, 55);
+    cpu.set_reg(Reg::R3, 0);
+    call_bionic(&mut bridge, BionicFuncId::EpollCtl, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    cpu.set_reg(Reg::R0, epfd);
+    cpu.set_reg(Reg::R1, 2);
+    cpu.set_reg(Reg::R2, 56);
     cpu.set_reg(Reg::R3, 0);
     call_bionic(&mut bridge, BionicFuncId::EpollCtl, &mut cpu, &mut mem).unwrap();
     assert_eq!(cpu.reg(Reg::R0), 0);
@@ -529,4 +558,53 @@ fn test_dns_https_service_gethostname_and_socketpair_ipc() {
     let mut ipc_got = [0u8; 4];
     mem.read_bytes(rbuf, &mut ipc_got).unwrap();
     assert_eq!(&ipc_got, b"IPC!");
+}
+
+#[test]
+fn test_siocgifconf_and_getifaddrs() {
+    let (mut bridge, mut mem, mut cpu) = setup();
+
+    // 1. SIOCGIFCONF with NULL buffer reports required byte count (32 bytes per ifreq)
+    let conf = scratch(0x800);
+    mem.write_u32(conf, 0).unwrap();
+    mem.write_u32(conf.add(4), 0).unwrap();
+    cpu.set_reg(Reg::R0, 0);
+    cpu.set_reg(Reg::R1, 0x8912); // SIOCGIFCONF
+    cpu.set_reg(Reg::R2, conf.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Ioctl, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    assert_eq!(mem.read_u32(conf).unwrap(), 32);
+
+    // 2. SIOCGIFCONF with buffer fills loopback "lo" 127.0.0.1 entry
+    let ifreqs = scratch(0x820);
+    mem.write_u32(conf, 64).unwrap();
+    mem.write_u32(conf.add(4), ifreqs.as_u32()).unwrap();
+    cpu.set_reg(Reg::R2, conf.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Ioctl, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    assert_eq!(mem.read_u32(conf).unwrap(), 32);
+    assert_eq!(mem.read_u8(ifreqs).unwrap(), b'l');
+    assert_eq!(mem.read_u8(ifreqs.add(1)).unwrap(), b'o');
+    let mut ip = [0u8; 4];
+    mem.read_bytes(ifreqs.add(20), &mut ip).unwrap();
+    assert_eq!(ip, [127, 0, 0, 1]);
+
+    // 3. getifaddrs -> inspect "lo" -> freeifaddrs
+    let ifap = scratch(0x880);
+    cpu.set_reg(Reg::R0, ifap.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::Getifaddrs, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    let head = mem.read_u32(ifap).unwrap();
+    assert_ne!(head, 0);
+    let name_p = GuestAddr::new(mem.read_u32(GuestAddr::new(head + 4)).unwrap());
+    assert_eq!(mem.read_u8(name_p).unwrap(), b'l');
+    assert_eq!(mem.read_u8(name_p.add(1)).unwrap(), b'o');
+    let addr_p = GuestAddr::new(mem.read_u32(GuestAddr::new(head + 12)).unwrap());
+    let mut ifa_ip = [0u8; 4];
+    mem.read_bytes(addr_p.add(4), &mut ifa_ip).unwrap();
+    assert_eq!(ifa_ip, [127, 0, 0, 1]);
+
+    cpu.set_reg(Reg::R0, head);
+    call_bionic(&mut bridge, BionicFuncId::Freeifaddrs, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
 }

@@ -62,8 +62,9 @@ fn test_getpwuid_and_getpwnam() {
     let name_addr = GuestAddr::new(mem.read_u32(pwd_addr).unwrap());
     let uid = mem.read_u32(pwd_addr.add(8)).unwrap();
     let gid = mem.read_u32(pwd_addr.add(12)).unwrap();
-    let dir_addr = GuestAddr::new(mem.read_u32(pwd_addr.add(20)).unwrap());
-    let shell_addr = GuestAddr::new(mem.read_u32(pwd_addr.add(24)).unwrap());
+    // ARM32 Bionic LP32 struct passwd: pw_dir @ +16, pw_shell @ +20 (24 bytes total)
+    let dir_addr = GuestAddr::new(mem.read_u32(pwd_addr.add(16)).unwrap());
+    let shell_addr = GuestAddr::new(mem.read_u32(pwd_addr.add(20)).unwrap());
 
     assert_eq!(read_string_at(&mem, name_addr), "root");
     assert_eq!(uid, 0);

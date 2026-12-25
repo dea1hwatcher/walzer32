@@ -102,3 +102,75 @@ fn test_ainputqueue_looper_attachment_and_native_activity_stubs() {
     call_bionic(&mut bridge, BionicFuncId::ANativeActivityHideSoftInput, &mut cpu, &mut mem).unwrap();
     assert_eq!(cpu.reg(Reg::R0), 0);
 }
+
+#[test]
+fn test_ainputqueue_dedup_fifo_and_reattach_preserves_events() {
+    let mut mem = FlatMemory::new(GuestAddr::new(0x7000_0000), 0x200_000);
+    let mut bridge = BionicBridge::new(
+        GuestAddr::new(0x7000_0000),
+        GuestAddr::new(0x7010_0000),
+        0x100_000,
+    );
+    bridge.install_stubs(&mut mem).unwrap();
+
+    let mut cpu = CpuState::new();
+    cpu.set_sp(0x701F_F000);
+
+    // Prepare looper 1 on thread 1 and looper 2 on thread 2
+    bridge.current_thread_id = 1;
+    cpu.set_reg(Reg::R0, 1);
+    call_bionic(&mut bridge, BionicFuncId::ALooperPrepare, &mut cpu, &mut mem).unwrap();
+    let looper1 = cpu.reg(Reg::R0);
+
+    bridge.current_thread_id = 2;
+    cpu.set_reg(Reg::R0, 1);
+    call_bionic(&mut bridge, BionicFuncId::ALooperPrepare, &mut cpu, &mut mem).unwrap();
+    let looper2 = cpu.reg(Reg::R0);
+    assert_ne!(looper1, looper2);
+
+    let queue_handle = 0x5002u32;
+    mem.write_u32(GuestAddr::new(cpu.sp()), 0x1111).unwrap();
+    cpu.set_reg(Reg::R0, queue_handle);
+    cpu.set_reg(Reg::R1, looper1);
+    cpu.set_reg(Reg::R2, 10);
+    cpu.set_reg(Reg::R3, 0);
+    call_bionic(&mut bridge, BionicFuncId::AInputQueueAttachLooper, &mut cpu, &mut mem).unwrap();
+
+    // First event signals wake once; second event is coalesced until queue drains
+    assert!(bridge.enqueue_input_event(queue_handle, 0xA1));
+    assert!(!bridge.enqueue_input_event(queue_handle, 0xA2));
+    assert!(bridge.input_queues[&queue_handle].wake_signaled);
+
+    // Reattach queue from looper1 -> looper2; looper1 must lose the fake fd,
+    // looper2 must gain it, and pending events must survive intact.
+    mem.write_u32(GuestAddr::new(cpu.sp()), 0x2222).unwrap();
+    cpu.set_reg(Reg::R0, queue_handle);
+    cpu.set_reg(Reg::R1, looper2);
+    cpu.set_reg(Reg::R2, 20);
+    cpu.set_reg(Reg::R3, 0);
+    call_bionic(&mut bridge, BionicFuncId::AInputQueueAttachLooper, &mut cpu, &mut mem).unwrap();
+
+    let fake_fd = 0x1000 + (queue_handle as i32);
+    assert!(!bridge.loopers[&1].fds.contains_key(&fake_fd));
+    assert!(bridge.loopers[&2].fds.contains_key(&fake_fd));
+    assert_eq!(bridge.input_queues[&queue_handle].pending_events, vec![0xA1, 0xA2]);
+
+    // Drain FIFO: first event leaves queue signaled; second event clears wake_signaled
+    let out_ev = GuestAddr::new(0x7005_0020);
+    cpu.set_reg(Reg::R0, queue_handle);
+    cpu.set_reg(Reg::R1, out_ev.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::AInputQueueGetEvent, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    assert_eq!(mem.read_u32(out_ev).unwrap(), 0xA1);
+    assert!(bridge.input_queues[&queue_handle].wake_signaled);
+
+    cpu.set_reg(Reg::R0, queue_handle);
+    cpu.set_reg(Reg::R1, out_ev.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::AInputQueueGetEvent, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+    assert_eq!(mem.read_u32(out_ev).unwrap(), 0xA2);
+    assert!(!bridge.input_queues[&queue_handle].wake_signaled);
+
+    // Enqueueing after full drain re-arms wake notification
+    assert!(bridge.enqueue_input_event(queue_handle, 0xA3));
+}

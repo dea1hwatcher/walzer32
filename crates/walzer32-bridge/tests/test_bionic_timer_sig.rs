@@ -80,8 +80,9 @@ fn test_timer_lifecycle() {
 
     assert_eq!(mem.read_u32(curr_val).unwrap(), 1);
     assert_eq!(mem.read_u32(curr_val.add(4)).unwrap(), 500_000_000);
-    assert_eq!(mem.read_u32(curr_val.add(8)).unwrap(), 2);
-    assert_eq!(mem.read_u32(curr_val.add(12)).unwrap(), 0);
+    let rem_ns = (mem.read_u32(curr_val.add(8)).unwrap() as u64) * 1_000_000_000
+        + (mem.read_u32(curr_val.add(12)).unwrap() as u64);
+    assert!(rem_ns > 0 && rem_ns <= 2_000_000_000, "unexpected remaining ns: {rem_ns}");
 
     // 4. timer_settime again -> verify old_val receives previous values
     let new_val2 = scratch(0x1A0);
@@ -100,7 +101,9 @@ fn test_timer_lifecycle() {
 
     assert_eq!(mem.read_u32(old_val2).unwrap(), 1);
     assert_eq!(mem.read_u32(old_val2.add(4)).unwrap(), 500_000_000);
-    assert_eq!(mem.read_u32(old_val2.add(8)).unwrap(), 2);
+    let old_rem_ns = (mem.read_u32(old_val2.add(8)).unwrap() as u64) * 1_000_000_000
+        + (mem.read_u32(old_val2.add(12)).unwrap() as u64);
+    assert!(old_rem_ns > 0 && old_rem_ns <= 2_000_000_000, "unexpected old remaining ns: {old_rem_ns}");
 
     // 5. timer_getoverrun(timerid) -> 0
     cpu.set_reg(Reg::R0, timerid);

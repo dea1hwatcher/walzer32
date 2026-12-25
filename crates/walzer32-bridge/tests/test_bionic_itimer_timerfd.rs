@@ -181,3 +181,58 @@ fn test_symbol_resolution() {
         assert_ne!(addr.unwrap().as_u32(), 0);
     }
 }
+
+#[test]
+fn test_timerfd_and_nanosleep_reject_invalid_timespec() {
+    let (mut bridge, mut mem, mut cpu) = setup();
+
+    // timerfd_create
+    cpu.set_reg(Reg::R0, 1);
+    cpu.set_reg(Reg::R1, 0);
+    call_bionic(&mut bridge, BionicFuncId::TimerfdCreate, &mut cpu, &mut mem).unwrap();
+    let fd = cpu.reg(Reg::R0);
+
+    // Seed valid value first
+    let spec = GuestAddr::new(HEAP_START + 0x0400);
+    mem.write_u32(spec, 1).unwrap();
+    mem.write_u32(spec.add(4), 100).unwrap();
+    mem.write_u32(spec.add(8), 2).unwrap();
+    mem.write_u32(spec.add(12), 200).unwrap();
+    cpu.set_reg(Reg::R0, fd);
+    cpu.set_reg(Reg::R1, 0);
+    cpu.set_reg(Reg::R2, spec.as_u32());
+    cpu.set_reg(Reg::R3, 0);
+    call_bionic(&mut bridge, BionicFuncId::TimerfdSettime, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), 0);
+
+    // Invalid tv_nsec >= 1_000_000_000 -> -1 and previous value preserved
+    mem.write_u32(spec.add(12), 1_000_000_000).unwrap();
+    cpu.set_reg(Reg::R0, fd);
+    cpu.set_reg(Reg::R1, 0);
+    cpu.set_reg(Reg::R2, spec.as_u32());
+    cpu.set_reg(Reg::R3, 0);
+    call_bionic(&mut bridge, BionicFuncId::TimerfdSettime, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), u32::MAX);
+
+    let out = GuestAddr::new(HEAP_START + 0x0420);
+    cpu.set_reg(Reg::R0, fd);
+    cpu.set_reg(Reg::R1, out.as_u32());
+    call_bionic(&mut bridge, BionicFuncId::TimerfdGettime, &mut cpu, &mut mem).unwrap();
+    assert_eq!(mem.read_u32(out.add(12)).unwrap(), 200);
+
+    // nanosleep rejects tv_nsec >= 1_000_000_000 and negative tv_sec
+    let ts = GuestAddr::new(HEAP_START + 0x0440);
+    mem.write_u32(ts, 0).unwrap();
+    mem.write_u32(ts.add(4), 1_000_000_000).unwrap();
+    cpu.set_reg(Reg::R0, ts.as_u32());
+    cpu.set_reg(Reg::R1, 0);
+    call_bionic(&mut bridge, BionicFuncId::Nanosleep, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), u32::MAX);
+
+    mem.write_u32(ts, (-1i32) as u32).unwrap();
+    mem.write_u32(ts.add(4), 0).unwrap();
+    cpu.set_reg(Reg::R0, ts.as_u32());
+    cpu.set_reg(Reg::R1, 0);
+    call_bionic(&mut bridge, BionicFuncId::Nanosleep, &mut cpu, &mut mem).unwrap();
+    assert_eq!(cpu.reg(Reg::R0), u32::MAX);
+}
