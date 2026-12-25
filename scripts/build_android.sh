@@ -25,7 +25,25 @@ fi
 # 2. Build libwalzer32.so cdylib
 echo -e "\n[2/4] Compiling walzer32-android cdylib (${TARGET})..."
 cd "${ROOT_DIR}"
-cargo build -p walzer32-android --profile "${PROFILE}" --target "${TARGET}"
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+if [[ -z "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-}" ]]; then
+    for ndk in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" $(ls -d "${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/"* 2>/dev/null | sort -r); do
+        [[ -n "${ndk}" ]] || continue
+        for host_tag in linux-x86_64 darwin-x86_64; do
+            clang="${ndk}/toolchains/llvm/prebuilt/${host_tag}/bin/aarch64-linux-android29-clang"
+            if [[ -x "${clang}" ]]; then
+                export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${clang}"
+                ar="${ndk}/toolchains/llvm/prebuilt/${host_tag}/bin/llvm-ar"
+                [[ -x "${ar}" && -z "${AR_aarch64_linux_android:-}" ]] && export AR_aarch64_linux_android="${ar}"
+                break 2
+            fi
+        done
+    done
+fi
+export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f-C\x1ftarget-cpu=cortex-a55\x1f-C\x1flink-arg=-Wl,-z,max-page-size=16384' \
+    "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+    "--remap-path-prefix=${ROOT_DIR}=/src")"
+cargo build --locked -p walzer32-android --profile "${PROFILE}" --target "${TARGET}"
 
 # 3. Copy libwalzer32.so into jniLibs
 echo -e "\n[3/4] Copying libwalzer32.so into Android container jniLibs..."

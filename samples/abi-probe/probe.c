@@ -1,0 +1,6 @@
+#include <jni.h>
+
+JNIEXPORT jint JNICALL Java_dev_walzer32_probe_MainActivity_calculate(
+        JNIEnv *env, jclass type, jint a, jint b) {
+    return a * b;
+}

@@ -37,8 +37,28 @@ if (-not ($installedTargets -match $Target)) {
 Write-Host "`n[2/4] Compiling walzer32-android cdylib ($Target)..." -ForegroundColor Yellow
 Push-Location $RootDir
 try {
-    Write-Host "Running: cargo build -p walzer32-android --profile $Profile --target $Target" -ForegroundColor Gray
-    & cargo build -p walzer32-android --profile $Profile --target $Target
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+    if (-not $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER) {
+        $sdkRoots = @($env:ANDROID_NDK_HOME, $env:ANDROID_NDK_ROOT, $env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, "D:\Android\Sdk") | Where-Object { $_ }
+        foreach ($r in $sdkRoots) {
+            $ndkDirs = if (Test-Path (Join-Path $r "toolchains")) { @(Get-Item $r) } elseif (Test-Path (Join-Path $r "ndk")) { Get-ChildItem (Join-Path $r "ndk") -Directory | Sort-Object Name -Descending } else { @() }
+            foreach ($nd in $ndkDirs) {
+                $bin = Join-Path $nd.FullName "toolchains\llvm\prebuilt\windows-x86_64\bin"
+                $clang = Join-Path $bin "aarch64-linux-android29-clang.cmd"
+                if (Test-Path $clang) {
+                    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $clang
+                    $ar = Join-Path $bin "llvm-ar.exe"
+                    if ((Test-Path $ar) -and -not $env:AR_aarch64_linux_android) { $env:AR_aarch64_linux_android = $ar }
+                    break
+                }
+            }
+            if ($env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER) { break }
+        }
+    }
+    $sep = [char]0x1F
+    $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$cargoHome=/cargo$sep--remap-path-prefix=$RootDir=/src$sep-C$($sep)target-cpu=cortex-a55$sep-C$($sep)link-arg=-Wl,-z,max-page-size=16384"
+    Write-Host "Running: cargo build --locked -p walzer32-android --profile $Profile --target $Target" -ForegroundColor Gray
+    & cargo build --locked -p walzer32-android --profile $Profile --target $Target
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }

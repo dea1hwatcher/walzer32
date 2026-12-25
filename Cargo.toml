@@ -24,6 +24,9 @@ license = "MIT OR Apache-2.0"
 bitflags = "2.8"
 thiserror = "2.0"
 byteorder = "1.5"
+miniz_oxide = "0.9.1"
+libc = "0.2"
+windows-sys = { version = "0.59", features = ["Win32_System_Memory"] }
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Android deployment profile — minimize binary size for on-device .so
