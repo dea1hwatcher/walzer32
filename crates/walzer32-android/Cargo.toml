@@ -3,6 +3,44 @@ name = "walzer32-android"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "suite_android_other"
+path = "tests/suite_android_other.rs"
+
+# Tests below mutate the process-global GLOBAL_SESSION singleton and must run in isolated processes.
+[[test]]
+name = "test_android_audio_jni"
+path = "tests/test_android_audio_jni.rs"
+
+[[test]]
+name = "test_android_properties_jni"
+path = "tests/test_android_properties_jni.rs"
+
+[[test]]
+name = "test_android_session"
+path = "tests/test_android_session.rs"
+
+[[test]]
+name = "test_cocos_touches"
+path = "tests/test_cocos_touches.rs"
+
+[[test]]
+name = "test_ndk_jni_e2e"
+path = "tests/test_ndk_jni_e2e.rs"
+
+[[test]]
+name = "test_obb_vfs"
+path = "tests/test_obb_vfs.rs"
+
+[[test]]
+name = "test_session_multithread_and_nonblocking"
+path = "tests/test_session_multithread_and_nonblocking.rs"
+
+[[test]]
+name = "test_tombstone_and_telemetry_jni"
+path = "tests/test_tombstone_and_telemetry_jni.rs"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

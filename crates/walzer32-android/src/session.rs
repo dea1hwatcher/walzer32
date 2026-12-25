@@ -114,12 +114,21 @@ pub unsafe extern "C" fn walzer32_universal_jni_dispatcher(
         let Some(session) = guard.as_mut() else {
             return 0;
         };
-        let args32 =
-            marshal_host_jni_frame_to_aapcs32(&desc.parsed_sig, &frame_copy, &mut session.jni);
+        let args32 = if let Some(rt) = &session.active_mt_runtime {
+            let mut jni = rt.jni.lock().unwrap_or_else(|e| e.into_inner());
+            marshal_host_jni_frame_to_aapcs32(&desc.parsed_sig, &frame_copy, &mut jni)
+        } else {
+            marshal_host_jni_frame_to_aapcs32(&desc.parsed_sig, &frame_copy, &mut session.jni)
+        };
         let out = match session.call_native(desc.guest_fn_ptr, &args32) {
             Ok(r0) => {
                 let r1 = session.engine.cpu.reg(Reg::R1);
-                unpack_guest_return_to_host_u64(desc.parsed_sig.ret, r0, r1, &session.jni)
+                if let Some(rt) = &session.active_mt_runtime {
+                    let jni = rt.jni.lock().unwrap_or_else(|e| e.into_inner());
+                    unpack_guest_return_to_host_u64(desc.parsed_sig.ret, r0, r1, &jni)
+                } else {
+                    unpack_guest_return_to_host_u64(desc.parsed_sig.ret, r0, r1, &session.jni)
+                }
             }
             Err(e) => {
                 log_e!(
@@ -613,6 +622,7 @@ pub struct Walzer32Session {
     pub registered_host_classes: HashSet<String>,
     pub initialized: bool,
     pub active_mt_runtime: Option<SharedGuestRuntime>,
+    pub(crate) touch_arrays: Option<crate::jni_exports::touches::GuestArrays>,
     pub main_stack_top: GuestAddr,
 }
 
@@ -685,6 +695,7 @@ impl Walzer32Session {
             mem.commit_range(hw_buffer_stubs, 0x100_000)?;// HardwareBuffer stubs
             mem.commit_range(stack_region, stack_size)?;  // Stack region (8MB)
             mem.commit_range(mmap_base,    0x200_0000)?;  // mmap dynamic heap (32MB dedicated pool)
+            walzer32_rt::install_kuser_helpers(&mut mem)?; // Linux ARM32 kuser_helpers (0xFFFF_0000)
         }
 
         // Suppress unused-variable warning on targets where arena_size is not used directly
@@ -703,7 +714,7 @@ impl Walzer32Session {
 
         let mut detected_pkg = "com.walzer32.loader".to_string();
         if let Ok(cmdline) = std::fs::read_to_string("/proc/self/cmdline") {
-            let name = cmdline.trim_matches('\0').trim();
+            let name = cmdline.split(['\0', ':']).next().unwrap_or_default().trim();
             if !name.is_empty() {
                 detected_pkg = name.to_string();
             }
@@ -712,7 +723,7 @@ impl Walzer32Session {
         let mut detected_apk = String::new();
         if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
             for line in maps.lines() {
-                if line.contains(&detected_pkg) && line.contains("base.apk") {
+                if line.contains(&format!("/{detected_pkg}-")) && line.trim_end().ends_with("/base.apk") {
                     if let Some(idx) = line.find("/data/app/") {
                         detected_apk = line[idx..].trim().to_string();
                         break;
@@ -805,6 +816,7 @@ impl Walzer32Session {
             registered_host_classes: HashSet::new(),
             initialized: true,
             active_mt_runtime: None,
+            touch_arrays: None,
             main_stack_top: stack_top,
         };
         session.sync_fast_channels();
@@ -1028,7 +1040,9 @@ impl Walzer32Session {
                 }
             }
             if let Some(onload_addr) = onload_opt {
-                let vm_ptr = self.jni.vm_ptr.as_u32();
+                let vm_ptr = self.active_mt_runtime.as_ref()
+                    .map(|rt| rt.jni.lock().unwrap().vm_ptr)
+                    .unwrap_or(self.jni.vm_ptr).as_u32();
                 self.call_native(onload_addr, &[vm_ptr, 0])?;
             }
             self.engine.cpu = saved_cpu;
@@ -1090,7 +1104,11 @@ impl Walzer32Session {
     /// Compiles pending guest `RegisterNatives` entries into executable AArch64 thunks
     /// and stages them in `pending_host_registrations` without calling into ART yet.
     pub fn compile_pending_jni_registrations(&mut self) -> usize {
-        let pending = self.jni.take_pending_registrations();
+        let pending = if let Some(rt) = &self.active_mt_runtime {
+            rt.jni.lock().unwrap().take_pending_registrations()
+        } else {
+            self.jni.take_pending_registrations()
+        };
         if pending.is_empty() {
             return 0;
         }
@@ -1115,6 +1133,33 @@ impl Walzer32Session {
             }
         }
         total
+    }
+
+    /// Resolve conventional Java_* exports in an unmodified application. Explicit
+    /// guest RegisterNatives bindings take precedence over name-based lookups.
+    pub fn bind_dex_exports(&mut self, methods: &[walzer32_apk::DexNativeMethod]) -> usize {
+        let mut count = 0;
+        for method in methods {
+            let class = method.class_name.replace('.', "/");
+            let key = (class.clone(), method.method_name.clone(), method.signature.clone());
+            if self.compiled_jni_thunks.contains_key(&key)
+                || class.starts_with("java/") || class.starts_with("android/")
+            {
+                continue;
+            }
+            let Some(addr) = self.jni_registry.find_by_symbol(&method.jni_symbol)
+                .or_else(|| self.jni_registry.find_by_symbol(&method.long_jni_symbol()))
+                .map(|info| info.fn_ptr) else { continue };
+            let (Ok(name), Ok(sig)) = (
+                std::ffi::CString::new(method.method_name.as_str()),
+                std::ffi::CString::new(method.signature.as_str()),
+            ) else { continue };
+            if let Some(thunk) = self.compile_jni_thunk(&class, &method.method_name, &method.signature, addr) {
+                self.pending_host_registrations.entry(class).or_default().push((name, sig, thunk.host_fn_ptr));
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Compiles any queued guest `RegisterNatives` calls and extracts the batch
@@ -1154,11 +1199,11 @@ impl Walzer32Session {
         if let Some(rt) = &self.active_mt_runtime {
             if let Some(g) = &rt.gles {
                 if let Ok(guard) = g.lock() {
-                    return guard.draw_calls.clone();
+                    return guard.draw_calls.iter().cloned().collect();
                 }
             }
         }
-        self.gles.draw_calls.clone()
+        self.gles.draw_calls.iter().cloned().collect()
     }
 
     /// Returns the total GLES swap buffers count across both single-threaded and active multi-threaded runtimes.
@@ -1337,6 +1382,9 @@ impl Walzer32Session {
     /// (`pthread_create` / `SYS_clone`), then lazily promotes execution to `SharedJit`
     /// and `SharedGuestRuntime` with real OS worker threads.
     pub fn call_native(&mut self, fn_addr: GuestAddr, args: &[u32]) -> Result<u32, SessionError> {
+        let main_tid = self.bionic.current_thread_id;
+        let idle = std::sync::Arc::clone(&self.bionic.idle_signals);
+        let _phase_guard = walzer32_rt::signals::CallPhaseGuard::enter(&idle, main_tid);
         let stack_top_u32 = self.main_stack_top.as_u32();
         let stack_bottom_u32 = stack_top_u32.saturating_sub(0x80_0000); // 8 MB stack
         let cur_sp = self.engine.cpu.sp();
@@ -2133,7 +2181,21 @@ impl Walzer32Session {
             }
         }
 
+        // The known game has handwritten JNI adapters for its renderer and
+        // callbacks. Preserve them in both the profile and original APK modes.
+        #[cfg(all(target_os = "android", feature = "systemless"))]
+        let declarations = if apk.is_arm32_only() && self.jni.package_name != "com.noodlecake.zombieroadtrip" {
+            apk.native_declarations()
+        } else {
+            Vec::new()
+        };
         let arm32_libs = apk.arm32_libraries();
+        let preferred = if arm32_libs.iter().any(|lib| lib.abi == "armeabi-v7a") {
+            "armeabi-v7a"
+        } else {
+            "armeabi"
+        };
+        let arm32_libs: Vec<_> = arm32_libs.into_iter().filter(|lib| lib.abi == preferred).collect();
         if arm32_libs.is_empty() {
             log_i!("Walzer32: No 32-bit ARM libraries found in APK!");
             self.attach_apk(apk_bytes);
@@ -2142,7 +2204,7 @@ impl Walzer32Session {
 
         let mut extracted: Vec<(String, Vec<u8>, Vec<String>)> = Vec::with_capacity(arm32_libs.len());
         for lib in &arm32_libs {
-            match apk.extract_library(&lib.filename) {
+            match apk.extract_library(&lib.path) {
                 Ok(data) => {
                     let needed = ElfParser::parse(&data)
                         .map(|p| p.needed_libraries())
@@ -2201,6 +2263,11 @@ impl Walzer32Session {
             }
         }
 
+        #[cfg(all(target_os = "android", feature = "systemless"))]
+        if !declarations.is_empty() {
+            let bound = self.bind_dex_exports(&declarations);
+            log_i!("Walzer32 module: bound {bound} DEX native methods");
+        }
         log_i!(
             "Walzer32: Finished loading {}/{} libraries. Total registered JNI methods: {}",
             self.loaded_libraries.len(),

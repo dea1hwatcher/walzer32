@@ -251,18 +251,21 @@ fn test_cli_apk_and_devices_e2e() {
     assert!(stdout.contains("Extracting & Running 32-bit Native Library: libtest.so"));
     assert!(stdout.contains("Return value: 49 (0x00000031)"));
 
-    // 3. Test `walzer32-cli devices`
+    // Cleanup
+    let _ = std::fs::remove_file(test_apk_path);
+}
+
+#[test]
+#[ignore = "requires live adb daemon on host"]
+fn test_cli_devices_e2e() {
+    let cli_exe = env!("CARGO_BIN_EXE_walzer32-cli");
     let dev_output = Command::new(cli_exe)
         .arg("devices")
         .output()
         .expect("Failed to execute walzer32-cli devices");
-
     assert!(dev_output.status.success());
     let stdout = String::from_utf8_lossy(&dev_output.stdout);
     assert!(stdout.contains("Walzer32 Android ADB Device Inspector"));
-
-    // Cleanup
-    let _ = std::fs::remove_file(test_apk_path);
 }
 
 #[test]

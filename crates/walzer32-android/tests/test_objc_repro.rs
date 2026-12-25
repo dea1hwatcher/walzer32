@@ -60,7 +60,7 @@ fn test_repro_objc_alignof_and_sel_register() {
         session.engine.cpu.set_thumb((align_sym.as_u32() & 1) != 0);
 
         println!("Testing objc_alignof_type on '{}'...", std::str::from_utf8(s).unwrap().trim_end_matches('\0'));
-        let res = session.engine.run(100_000);
+        let _res = session.engine.run(100_000);
         println!("  Result: pc=0x{:08x} r0={}", session.engine.cpu.pc().as_u32(), session.engine.cpu.reg(Reg::R0));
     }
 

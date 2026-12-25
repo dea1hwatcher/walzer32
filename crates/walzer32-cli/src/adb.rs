@@ -1,6 +1,36 @@
 use std::fs;
+use std::io::Read;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use walzer32_apk::ApkPackage;
+
+/// Runs a command with a hard wall-clock deadline (kills the child on timeout).
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    capture_stdout: bool,
+) -> std::io::Result<Option<(std::process::ExitStatus, String)>> {
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(if capture_stdout { Stdio::piped() } else { Stdio::null() });
+    let mut child = cmd.spawn()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut out = String::new();
+            if capture_stdout && let Some(mut stdout) = child.stdout.take() {
+                let _ = stdout.read_to_string(&mut out);
+            }
+            return Ok(Some((status, out)));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
 
 /// Structured description of a connected Android device inspected via ADB
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,7 +148,10 @@ pub fn adb_binary() -> std::ffi::OsString {
             return sdk_adb_unix.into_os_string();
         }
     }
-    if Command::new("adb").arg("version").output().is_ok() {
+    if matches!(
+        run_command_with_timeout(Command::new("adb").arg("version"), Duration::from_secs(2), false),
+        Ok(Some((st, _))) if st.success()
+    ) {
         return "adb".into();
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -145,58 +178,42 @@ pub fn adb_binary() -> std::ffi::OsString {
 /// Queries ADB for all currently connected and authorized Android devices
 pub fn list_devices() -> Result<Vec<AdbDeviceInfo>, Box<dyn std::error::Error>> {
     let adb = adb_binary();
-    // Bring the daemon up with detached stdio first: a freshly started (or
-    // restarted after a version mismatch) adb server inherits our pipe handles,
-    // which would keep `Command::output()` waiting for EOF until it exits.
-    let _ = Command::new(&adb)
-        .arg("start-server")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let output = Command::new(&adb).arg("devices").output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    // Bring the daemon up with detached stdio and a bounded timeout first: a freshly
+    // started adb server inherits pipe handles and can hang `Command::output()` forever.
+    let _ = run_command_with_timeout(
+        Command::new(&adb).arg("start-server"),
+        Duration::from_secs(5),
+        false,
+    );
+    let Some((_status, text)) = run_command_with_timeout(
+        Command::new(&adb).arg("devices"),
+        Duration::from_secs(5),
+        true,
+    )? else {
+        return Err("adb devices timed out after 5s".into());
+    };
     let serials = parse_adb_devices_output(&text);
 
     let mut devices = Vec::new();
     for ser in serials {
-        let abi_out = Command::new(&adb)
-            .args(["-s", &ser, "shell", "getprop", "ro.product.cpu.abilist"])
-            .output();
-        let abis = match abi_out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-            Err(_) => "unknown".to_string(),
-        };
+        // Batch all 4 getprop queries into a single adb shell round-trip per device.
+        let batch_cmd = "getprop ro.product.cpu.abilist; echo __W32__; getprop ro.product.model; echo __W32__; getprop ro.build.version.sdk; echo __W32__; getprop ro.build.version.release";
+        let raw = run_command_with_timeout(
+            Command::new(&adb).args(["-s", &ser, "shell", batch_cmd]),
+            Duration::from_secs(5),
+            true,
+        )
+        .ok()
+        .flatten()
+        .map(|(_, s)| s)
+        .unwrap_or_default();
+        let mut parts = raw.split("__W32__").map(str::trim);
+        let abis = parts.next().filter(|s| !s.is_empty()).unwrap_or("unknown");
+        let model = parts.next().filter(|s| !s.is_empty()).unwrap_or("Android Device");
+        let sdk = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let release = parts.next().filter(|s| !s.is_empty());
 
-        let model_out = Command::new(&adb)
-            .args(["-s", &ser, "shell", "getprop", "ro.product.model"])
-            .output();
-        let model = match model_out {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-            Err(_) => "Android Device".to_string(),
-        };
-
-        let sdk_out = Command::new(&adb)
-            .args(["-s", &ser, "shell", "getprop", "ro.build.version.sdk"])
-            .output();
-        let sdk = sdk_out
-            .ok()
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok());
-
-        let rel_out = Command::new(&adb)
-            .args(["-s", &ser, "shell", "getprop", "ro.build.version.release"])
-            .output();
-        let release = rel_out
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-
-        devices.push(parse_device_info(
-            &ser,
-            &model,
-            &abis,
-            sdk,
-            release.as_deref(),
-        ));
+        devices.push(parse_device_info(&ser, model, abis, sdk, release));
     }
 
     Ok(devices)

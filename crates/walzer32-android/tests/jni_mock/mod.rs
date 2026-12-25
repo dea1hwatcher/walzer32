@@ -8,6 +8,8 @@ enum MockObj {
     Str(CString),
     ByteArray(Vec<u8>),
     ShortArray(Vec<i16>),
+    IntArray(Vec<i32>),
+    FloatArray(Vec<f32>),
 }
 
 struct MockState {
@@ -74,7 +76,27 @@ unsafe extern "C" fn mock_get_array_length(_env: JNIEnv, arr: JObject) -> JInt {
     match unsafe { &*(arr as *const MockObj) } {
         MockObj::ByteArray(v) => v.len() as JInt,
         MockObj::ShortArray(v) => v.len() as JInt,
+        MockObj::IntArray(v) => v.len() as JInt,
+        MockObj::FloatArray(v) => v.len() as JInt,
         MockObj::Str(_) => 0,
+    }
+}
+
+unsafe extern "C" fn mock_get_int_array_region(
+    _env: JNIEnv, arr: JObject, start: JInt, len: JInt, dst: *mut i32,
+) {
+    if let MockObj::IntArray(v) = unsafe { &*arr.cast::<MockObj>() } {
+        let src = &v[start as usize..(start + len) as usize];
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+    }
+}
+
+unsafe extern "C" fn mock_get_float_array_region(
+    _env: JNIEnv, arr: JObject, start: JInt, len: JInt, dst: *mut f32,
+) {
+    if let MockObj::FloatArray(v) = unsafe { &*arr.cast::<MockObj>() } {
+        let src = &v[start as usize..(start + len) as usize];
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
     }
 }
 
@@ -135,6 +157,8 @@ impl MockJniEnv {
         vtable[170] = mock_release_string_utf_chars as *const c_void;
         vtable[171] = mock_get_array_length as *const c_void;
         vtable[200] = mock_get_byte_array_region as *const c_void;
+        vtable[203] = mock_get_int_array_region as *const c_void;
+        vtable[205] = mock_get_float_array_region as *const c_void;
         vtable[210] = mock_set_short_array_region as *const c_void;
         vtable[228] = mock_exception_check as *const c_void;
 
@@ -173,6 +197,20 @@ impl MockJniEnv {
         let ptr: *mut MockObj = &mut *obj;
         self.state.objects.lock().unwrap().push(obj);
         ptr as JByteArray
+    }
+
+    pub fn new_int_array(&self, data: &[i32]) -> JObject {
+        let mut obj = Box::new(MockObj::IntArray(data.to_vec()));
+        let ptr: *mut MockObj = &mut *obj;
+        self.state.objects.lock().unwrap().push(obj);
+        ptr.cast()
+    }
+
+    pub fn new_float_array(&self, data: &[f32]) -> JObject {
+        let mut obj = Box::new(MockObj::FloatArray(data.to_vec()));
+        let ptr: *mut MockObj = &mut *obj;
+        self.state.objects.lock().unwrap().push(obj);
+        ptr.cast()
     }
 
     pub fn new_short_array(&self, len: usize) -> JShortArray {

@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+pub(crate) mod touches;
 #[cfg(target_os = "android")]
 mod background_music;
 #[cfg(target_os = "android")]
@@ -2316,16 +2317,7 @@ pub unsafe extern "C" fn Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeTouchesBeg
     y: JFloat,
     timestamp: JLong,
 ) {
-    if let Ok(mut guard) = get_or_init_session() {
-        if let Some(session) = guard.as_mut() {
-            session.on_touch_event(0, x, y, id as u32);
-            let env_ptr = session.jni.env_ptr.as_u32();
-            if let Some(info) = session.jni_registry.find_by_symbol("Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeTouchesBegin") {
-                let fn_ptr = info.fn_ptr;
-                let _ = session.call_native(fn_ptr, &[env_ptr, 1, id as u32, x.to_bits(), y.to_bits(), timestamp as u32, (timestamp >> 32) as u32]);
-            }
-        }
-    }
+    touches::single(0, id, x, y, timestamp);
 }
 
 #[unsafe(no_mangle)]
@@ -2337,38 +2329,31 @@ pub unsafe extern "C" fn Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeTouchesEnd
     y: JFloat,
     timestamp: JLong,
 ) {
-    if let Ok(mut guard) = get_or_init_session() {
-        if let Some(session) = guard.as_mut() {
-            session.on_touch_event(1, x, y, id as u32);
-            let env_ptr = session.jni.env_ptr.as_u32();
-            if let Some(info) = session.jni_registry.find_by_symbol("Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeTouchesEnd") {
-                let fn_ptr = info.fn_ptr;
-                let _ = session.call_native(fn_ptr, &[env_ptr, 1, id as u32, x.to_bits(), y.to_bits(), timestamp as u32, (timestamp >> 32) as u32]);
-            }
-        }
-    }
+    touches::single(1, id, x, y, timestamp);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeTouchesMove(
-    _env: JNIEnv,
+    env: JNIEnv,
     _clazz: JClass,
-    _ids: JObject,
-    _xs: JObject,
-    _ys: JObject,
-    _timestamp: JLong,
+    ids: JObject,
+    xs: JObject,
+    ys: JObject,
+    timestamp: JLong,
 ) {
+    unsafe { touches::multi(env, 2, ids, xs, ys, timestamp) };
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_org_cocos2dx_lib_Cocos2dxRenderer_nativeTouchesCancel(
-    _env: JNIEnv,
+    env: JNIEnv,
     _clazz: JClass,
-    _ids: JObject,
-    _xs: JObject,
-    _ys: JObject,
-    _timestamp: JLong,
+    ids: JObject,
+    xs: JObject,
+    ys: JObject,
+    timestamp: JLong,
 ) {
+    unsafe { touches::multi(env, 3, ids, xs, ys, timestamp) };
 }
 
 #[unsafe(no_mangle)]
