@@ -6,4 +6,8 @@
 touch "$MODPATH/skip_mount"
 set_perm "$MODPATH/ctl.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
-ui_print "Walzer32 installed. Action toggles the supported app until reboot."
+set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+set_perm "$MODPATH/service.sh" 0 0 0755
+set_perm "$MODPATH/auto.sh" 0 0 0755
+ui_print "Walzer32 installed. Reboot for ARM32 installation support."
+ui_print "An incomplete boot selects manual mode on the following boot."

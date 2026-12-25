@@ -6,12 +6,15 @@
 
 ## Systemless module preview
 
-The deployment target is a systemless ARM32 compatibility module for KernelSU,
-Magisk and APatch on ARM64-only Android. The first [module preview](module/README.md)
-loads the runtime from a per-package bind mount. It currently needs an installed
-ARM64 host and a matching profile. The original ARM32 APK can supply all guest
-libraries and assets without being modified. PackageManager integration for a
-standalone ARM32 installation is still pending.
+The [systemless module](module/README.md) enables the stock Android installer
+to accept single ARM32 APKs with their original signatures on supported
+ARM64-only devices. Install the module, reboot, then open the APK from Files.
+The module attaches the translator automatically. The older ARM64 host profile
+remains available separately for Zombie Road Trip.
+
+The standalone JNI probe passed on Xperia 5 V with KernelSU, Android 16 and
+4 KiB pages. Application compatibility varies. Magisk, APatch and other
+phones still need testing. Devices with 16 KiB pages are unsupported.
 
 Build the manager ZIP with `python scripts/build_module.py`. The output is
 `target/walzer32-module.zip`. Game files are supplied separately.

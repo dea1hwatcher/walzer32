@@ -1,6 +1,6 @@
 id=walzer32
 name=Walzer32 ARM32 runtime (preview)
-version=0.2.0
-versionCode=2
+version=0.3.0
+versionCode=4
 author=Walzer32 Contributors
-description=ARM32 translation inside an ARM64 app. Use Action for the supported Zombie Road Trip host. Manual activation only.
+description=Experimental ARM32 APK installation on 4 KiB ARM64-only devices. Reboot to activate. Action checks installed apps and supports the legacy game host.
