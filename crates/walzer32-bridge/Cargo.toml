@@ -3,6 +3,23 @@ name = "walzer32-bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "suite_bionic_core"
+path = "tests/suite_bionic_core.rs"
+
+[[test]]
+name = "suite_bionic_sys_net"
+path = "tests/suite_bionic_sys_net.rs"
+
+[[test]]
+name = "suite_graphics_audio"
+path = "tests/suite_graphics_audio.rs"
+
+[[test]]
+name = "suite_jni_misc"
+path = "tests/suite_jni_misc.rs"
 
 [dependencies]
 walzer32-core = { path = "../walzer32-core" }
@@ -13,8 +30,8 @@ walzer32-interp = { path = "../walzer32-interp" }
 walzer32-emitter-a64 = { path = "../walzer32-emitter-a64" }
 walzer32-apk = { path = "../walzer32-apk" }
 byteorder.workspace = true
-miniz_oxide = "0.9.1"
+miniz_oxide.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
-libc = "0.2"
+libc.workspace = true

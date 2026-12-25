@@ -226,6 +226,7 @@ pub mod jni_idx {
     pub const GET_BOOLEAN_ARRAY_REGION: u32 = 199;
     pub const GET_BYTE_ARRAY_REGION: u32 = 200;
     pub const GET_INT_ARRAY_REGION: u32 = 203;
+    pub const GET_FLOAT_ARRAY_REGION: u32 = 205;
     pub const SET_BOOLEAN_ARRAY_REGION: u32 = 207;
     pub const SET_BYTE_ARRAY_REGION: u32 = 208;
     pub const SET_INT_ARRAY_REGION: u32 = 211;
@@ -337,9 +338,11 @@ pub struct JniBridge {
     pub next_handle: u32,
     pub strings: HashMap<u32, String>,
     pub string_addrs: HashMap<u32, GuestAddr>,
+    pub utf16_string_addrs: HashMap<u32, GuestAddr>,
     pub classes: HashMap<String, u32>,
     pub methods: HashMap<u32, MethodDescriptor>,
     pub field_descriptors: HashMap<u32, FieldDescriptor>,
+    pub field_id_cache: HashMap<(u32, String, String, bool), u32>,
     pub field_values: HashMap<(u32, u32), JniValue>,
     pub global_refs: HashMap<u32, u32>,
     pub local_refs: HashMap<u32, u32>,
@@ -394,9 +397,11 @@ impl JniBridge {
             next_handle: 100,
             strings: HashMap::new(),
             string_addrs: HashMap::new(),
+            utf16_string_addrs: HashMap::new(),
             classes: HashMap::new(),
             methods: HashMap::new(),
             field_descriptors: HashMap::new(),
+            field_id_cache: HashMap::new(),
             field_values: HashMap::new(),
             global_refs: HashMap::new(),
             local_refs: HashMap::new(),
@@ -1227,19 +1232,26 @@ impl JniBridge {
 
                 let name = Self::read_c_string(mem, name_addr)?;
                 let signature = Self::read_c_string(mem, sig_addr)?;
+                let is_static = func_idx == jni_idx::GET_STATIC_FIELD_ID;
+                let key = (clazz, name.clone(), signature.clone(), is_static);
 
-                let field_id = self.next_handle;
-                self.next_handle += 1;
-
-                self.field_descriptors.insert(
-                    field_id,
-                    FieldDescriptor {
-                        class_handle: clazz,
-                        name,
-                        signature,
-                        is_static: func_idx == jni_idx::GET_STATIC_FIELD_ID,
-                    },
-                );
+                let field_id = if let Some(&existing) = self.field_id_cache.get(&key) {
+                    existing
+                } else {
+                    let id = self.next_handle;
+                    self.next_handle += 1;
+                    self.field_descriptors.insert(
+                        id,
+                        FieldDescriptor {
+                            class_handle: clazz,
+                            name,
+                            signature,
+                            is_static,
+                        },
+                    );
+                    self.field_id_cache.insert(key, id);
+                    id
+                };
 
                 cpu.set_reg(Reg::R0, field_id);
             }
@@ -1366,6 +1378,43 @@ impl JniBridge {
             jni_idx::RELEASE_STRING_UTF_CHARS => {
                 cpu.set_reg(Reg::R0, 0);
             }
+            jni_idx::GET_STRING_CHARS => {
+                let handle = cpu.reg(Reg::R1);
+                let is_copy_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                if handle == 0 {
+                    // Match ART: GetStringChars(null) returns NULL, never "".
+                    cpu.set_reg(Reg::R0, 0);
+                } else if let Some(&cached) = self.utf16_string_addrs.get(&handle) {
+                    if is_copy_ptr.as_u32() != 0 {
+                        mem.write_u8(is_copy_ptr, JNI_FALSE)?;
+                    }
+                    cpu.set_reg(Reg::R0, cached.as_u32());
+                } else if let Some(text) = self.strings.get(&handle).cloned() {
+                    let units: Vec<u16> = text.encode_utf16().collect();
+                    let byte_len = (units.len() + 1) * 2;
+                    let needed = ((byte_len as u32) + 3) & !3;
+                    if self.string_heap_cur.add(needed) > self.string_heap_limit {
+                        cpu.set_reg(Reg::R0, 0);
+                    } else {
+                        let addr = self.string_heap_cur;
+                        for (i, u) in units.iter().enumerate() {
+                            mem.write_u16(addr.add((i as u32) * 2), *u)?;
+                        }
+                        mem.write_u16(addr.add((units.len() as u32) * 2), 0)?;
+                        self.string_heap_cur = addr.add(needed);
+                        self.utf16_string_addrs.insert(handle, addr);
+                        if is_copy_ptr.as_u32() != 0 {
+                            mem.write_u8(is_copy_ptr, JNI_TRUE)?;
+                        }
+                        cpu.set_reg(Reg::R0, addr.as_u32());
+                    }
+                } else {
+                    cpu.set_reg(Reg::R0, 0);
+                }
+            }
+            jni_idx::RELEASE_STRING_CHARS => {
+                cpu.set_reg(Reg::R0, 0);
+            }
 
             // ── Arrays ─────────────────────────────────────────────────────────
             jni_idx::GET_ARRAY_LENGTH => {
@@ -1447,6 +1496,27 @@ impl JniBridge {
                 cpu.set_reg(Reg::R0, addr);
             }
             jni_idx::RELEASE_FLOAT_ARRAY_ELEMENTS => {
+                cpu.set_reg(Reg::R0, 0);
+            }
+            jni_idx::GET_INT_ARRAY_REGION | jni_idx::GET_FLOAT_ARRAY_REGION => {
+                // Both int and float occupy one 32-bit word. Preserve the bits,
+                // including fractional coordinates, when copying a subrange.
+                let handle = cpu.reg(Reg::R1);
+                let start = cpu.reg(Reg::R2) as usize;
+                let len = cpu.reg(Reg::R3) as usize;
+                if let Some(&(base, size, 4)) = self.arrays.get(&handle) {
+                    if start <= size && len <= size - start && len > 0 {
+                        let dest = GuestAddr::new(mem.read_u32(GuestAddr::new(cpu.sp()))?);
+                        if dest.as_u32() != 0 {
+                            let mut buf = [0u8; 128];
+                            for offset in (0..len).step_by(buf.len() / 4) {
+                                let bytes = (len - offset).min(buf.len() / 4) * 4;
+                                mem.read_bytes(base.add(((start + offset) * 4) as u32), &mut buf[..bytes])?;
+                                mem.write_bytes(dest.add((offset * 4) as u32), &buf[..bytes])?;
+                            }
+                        }
+                    }
+                }
                 cpu.set_reg(Reg::R0, 0);
             }
             jni_idx::GET_BYTE_ARRAY_REGION => {
@@ -1643,16 +1713,6 @@ impl JniBridge {
     }
 
     fn read_c_string(mem: &impl Memory, addr: GuestAddr) -> Result<String, MemoryError> {
-        let mut bytes = Vec::new();
-        let mut cur = addr;
-        loop {
-            let b = mem.read_u8(cur)?;
-            if b == 0 {
-                break;
-            }
-            bytes.push(b);
-            cur = cur.add(1);
-        }
-        Ok(String::from_utf8_lossy(&bytes).to_string())
+        walzer32_core::read_guest_cstring(mem, addr, walzer32_core::DEFAULT_MAX_CSTRING_LEN)
     }
 }

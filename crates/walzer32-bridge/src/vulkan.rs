@@ -434,20 +434,7 @@ impl VulkanBridge {
     }
 
     fn read_c_string(mem: &impl Memory, addr: GuestAddr) -> Result<String, MemoryError> {
-        if addr.as_u32() == 0 {
-            return Ok(String::new());
-        }
-        let mut bytes = Vec::new();
-        let mut cur = addr;
-        for _ in 0..4096 {
-            let b = mem.read_u8(cur)?;
-            if b == 0 {
-                break;
-            }
-            bytes.push(b);
-            cur = cur.add(1);
-        }
-        Ok(String::from_utf8_lossy(&bytes).to_string())
+        walzer32_core::read_guest_cstring(mem, addr, 4096)
     }
 
     #[cfg(target_os = "android")]

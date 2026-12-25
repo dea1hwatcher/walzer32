@@ -1,4 +1,5 @@
 #![allow(clippy::too_many_arguments, clippy::collapsible_if, clippy::type_complexity)]
+pub mod android_ndk;
 pub mod asset;
 pub mod audio;
 pub mod audio_resample;
@@ -7,6 +8,7 @@ pub mod bionic;
 pub mod bionic_net;
 pub mod bionic_regex;
 pub mod bionic_zlib;
+pub mod deferred_refs;
 pub mod gles;
 pub mod hardware_buffer;
 pub mod host;
@@ -14,6 +16,7 @@ pub mod jni;
 pub mod jni_thunk;
 pub mod property;
 pub mod surface;
+pub mod tex_decode;
 pub mod trampoline;
 pub mod vulkan;
 

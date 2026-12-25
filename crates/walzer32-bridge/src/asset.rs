@@ -84,6 +84,116 @@ pub struct AssetBridge {
     pub stats_bytes_read: u64,
 }
 
+/// Normalizes an Android asset path by stripping leading `./`, `/`, and `assets/`.
+pub(crate) fn normalize_asset_path(raw: &str) -> String {
+    raw.trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_start_matches("assets/")
+        .to_string()
+}
+
+/// Copies up to `count` bytes from `data[*cursor..]` into guest memory and advances `*cursor`.
+pub(crate) fn aasset_read_slice(
+    data: &[u8],
+    cursor: &mut usize,
+    buf_ptr: GuestAddr,
+    count: usize,
+    mem: &mut (impl Memory + ?Sized),
+) -> Result<usize, MemoryError> {
+    let available = data.len().saturating_sub(*cursor);
+    let to_read = count.min(available);
+    if to_read > 0 {
+        mem.write_bytes(buf_ptr, &data[*cursor..*cursor + to_read])?;
+        *cursor += to_read;
+    }
+    Ok(to_read)
+}
+
+/// Computes a POSIX seek (`SEEK_SET=0`, `SEEK_CUR=1`, `SEEK_END=2`) for an asset stream.
+pub(crate) fn aasset_seek(
+    len: usize,
+    cursor: &mut usize,
+    offset: i64,
+    whence: i32,
+    clamp_end: bool,
+) -> Option<u64> {
+    let new_pos: i64 = match whence {
+        0 => offset,
+        1 => (*cursor as i64).checked_add(offset)?,
+        2 => (len as i64).checked_add(offset)?,
+        _ => return None,
+    };
+    if new_pos < 0 {
+        return None;
+    }
+    let next = if clamp_end {
+        (new_pos as usize).min(len)
+    } else {
+        new_pos as usize
+    };
+    *cursor = next;
+    Some(next as u64)
+}
+
+/// Collects sorted immediate child names under `raw_dir` from asset/VFS path keys.
+pub(crate) fn collect_asset_dir_entries<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    raw_dir: &str,
+) -> (String, Vec<String>) {
+    let normalized_dir = raw_dir
+        .trim_start_matches('/')
+        .trim_start_matches("assets/")
+        .trim_end_matches('/')
+        .to_string();
+    let mut matched = Vec::new();
+    for key in keys {
+        let clean = key.trim_start_matches('/').trim_start_matches("assets/");
+        let matches = if normalized_dir.is_empty() {
+            true
+        } else if let Some(rest) = clean.strip_prefix(&normalized_dir) {
+            rest.starts_with('/')
+        } else {
+            false
+        };
+        if !matches || clean == normalized_dir {
+            continue;
+        }
+        let relative = if normalized_dir.is_empty() {
+            clean
+        } else {
+            clean[normalized_dir.len()..].trim_start_matches('/')
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        let child = relative.split('/').next().unwrap_or(relative).to_string();
+        if !matched.contains(&child) {
+            matched.push(child);
+        }
+    }
+    matched.sort();
+    (normalized_dir, matched)
+}
+
+/// Writes the next directory entry name into `name_buf` (NUL-terminated) and advances `*cursor`.
+pub(crate) fn aasset_dir_next(
+    file_names: &[String],
+    cursor: &mut usize,
+    name_buf: GuestAddr,
+    mem: &mut (impl Memory + ?Sized),
+) -> Result<u32, MemoryError> {
+    if *cursor < file_names.len() && name_buf.as_u32() != 0 {
+        let name = &file_names[*cursor];
+        *cursor += 1;
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.push(0);
+        mem.write_bytes(name_buf, &bytes)?;
+        Ok(name_buf.as_u32())
+    } else {
+        Ok(0)
+    }
+}
+
 impl AssetBridge {
     pub fn new(stub_base: GuestAddr, heap_start: GuestAddr, heap_size: u32) -> Self {
         let mut bridge = Self {
@@ -222,11 +332,7 @@ impl AssetBridge {
                     return Ok(true);
                 }
                 let filename = Self::read_c_string(mem, filename_ptr)?;
-                let normalized = filename
-                    .trim_start_matches("./")
-                    .trim_start_matches('/')
-                    .trim_start_matches("assets/")
-                    .to_string();
+                let normalized = normalize_asset_path(&filename);
 
                 let entry = self
                     .assets_map
@@ -260,41 +366,27 @@ impl AssetBridge {
                 let count = cpu.reg(Reg::R2) as usize;
 
                 if let Some(asset) = self.open_assets.get_mut(&handle) {
-                    let available = asset.data.len().saturating_sub(asset.cursor);
-                    let to_read = count.min(available);
-                    if to_read > 0 {
-                        mem.write_bytes(buf_ptr, &asset.data[asset.cursor..asset.cursor + to_read])?;
-                        asset.cursor += to_read;
-                        self.stats_bytes_read += to_read as u64;
-                        cpu.set_reg(Reg::R0, to_read as u32);
-                    } else {
-                        cpu.set_reg(Reg::R0, 0);
-                    }
+                    let read = aasset_read_slice(&asset.data, &mut asset.cursor, buf_ptr, count, mem)?;
+                    self.stats_bytes_read += read as u64;
+                    cpu.set_reg(Reg::R0, read as u32);
                 } else {
                     cpu.set_reg(Reg::R0, (-1i32) as u32); // Error
                 }
             }
             AssetFuncId::AAssetSeek | AssetFuncId::AAssetSeek64 => {
                 let handle = cpu.reg(Reg::R0);
-                let offset = cpu.reg(Reg::R1) as i32;
+                let offset = cpu.reg(Reg::R1) as i32 as i64;
                 let whence = cpu.reg(Reg::R2) as i32;
 
                 if let Some(asset) = self.open_assets.get_mut(&handle) {
-                    let new_cursor = match whence {
-                        0 => offset as isize,                                // SEEK_SET
-                        1 => (asset.cursor as isize) + (offset as isize),    // SEEK_CUR
-                        2 => (asset.data.len() as isize) + (offset as isize),// SEEK_END
-                        _ => -1,
-                    };
-
-                    if new_cursor < 0 {
-                        cpu.set_reg(Reg::R0, (-1i32) as u32);
-                    } else {
-                        asset.cursor = (new_cursor as usize).min(asset.data.len());
-                        cpu.set_reg(Reg::R0, asset.cursor as u32);
-                        if func_id == AssetFuncId::AAssetSeek64 {
-                            cpu.set_reg(Reg::R1, 0); // High 32 bits
+                    match aasset_seek(asset.data.len(), &mut asset.cursor, offset, whence, true) {
+                        Some(pos) => {
+                            cpu.set_reg(Reg::R0, pos as u32);
+                            if func_id == AssetFuncId::AAssetSeek64 {
+                                cpu.set_reg(Reg::R1, (pos >> 32) as u32);
+                            }
                         }
+                        None => cpu.set_reg(Reg::R0, (-1i32) as u32),
                     }
                 } else {
                     cpu.set_reg(Reg::R0, (-1i32) as u32);
@@ -354,25 +446,8 @@ impl AssetBridge {
                 } else {
                     String::new()
                 };
-                let normalized_dir = dir_name.trim_start_matches('/').trim_start_matches("assets/").to_string();
-
-                // Find all child files under normalized_dir
-                let mut matched_files = Vec::new();
-                for key in self.assets_map.keys() {
-                    let clean = key.trim_start_matches("assets/");
-                    if (normalized_dir.is_empty() || clean.starts_with(&normalized_dir)) && clean != normalized_dir {
-                        let relative = if normalized_dir.is_empty() {
-                            clean
-                        } else {
-                            clean[normalized_dir.len()..].trim_start_matches('/')
-                        };
-                        let child_name = relative.split('/').next().unwrap_or(relative).to_string();
-                        if !matched_files.contains(&child_name) {
-                            matched_files.push(child_name);
-                        }
-                    }
-                }
-                matched_files.sort();
+                let (normalized_dir, matched_files) =
+                    collect_asset_dir_entries(self.assets_map.keys().map(String::as_str), &dir_name);
 
                 let handle = self.next_dir_handle;
                 self.next_dir_handle = self.next_dir_handle.wrapping_add(1);
@@ -400,17 +475,8 @@ impl AssetBridge {
             AssetFuncId::AAssetDirGetNextFileName => {
                 let handle = cpu.reg(Reg::R0);
                 if let Some(dir) = self.open_dirs.get_mut(&handle) {
-                    if dir.current_index < dir.file_names.len() {
-                        let name = &dir.file_names[dir.current_index];
-                        dir.current_index += 1;
-
-                        let mut bytes = name.as_bytes().to_vec();
-                        bytes.push(0); // Null terminator
-                        let _ = mem.write_bytes(dir.name_buf_addr, &bytes);
-                        cpu.set_reg(Reg::R0, dir.name_buf_addr.as_u32());
-                    } else {
-                        cpu.set_reg(Reg::R0, 0); // End of directory
-                    }
+                    let ptr = aasset_dir_next(&dir.file_names, &mut dir.current_index, dir.name_buf_addr, mem)?;
+                    cpu.set_reg(Reg::R0, ptr);
                 } else {
                     cpu.set_reg(Reg::R0, 0);
                 }
@@ -442,17 +508,7 @@ impl AssetBridge {
     }
 
     fn read_c_string(mem: &impl Memory, addr: GuestAddr) -> Result<String, MemoryError> {
-        let mut bytes = Vec::new();
-        let mut cur = addr;
-        loop {
-            let b = mem.read_u8(cur)?;
-            if b == 0 {
-                break;
-            }
-            bytes.push(b);
-            cur = cur.add(1);
-        }
-        Ok(String::from_utf8_lossy(&bytes).to_string())
+        walzer32_core::read_guest_cstring(mem, addr, walzer32_core::DEFAULT_MAX_CSTRING_LEN)
     }
 }
 

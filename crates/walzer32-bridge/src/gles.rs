@@ -99,6 +99,18 @@ pub const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
 pub const GL_RGBA: u32 = 0x1908;
 pub const GL_RGB: u32 = 0x1907;
 pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+pub const GL_HALF_FLOAT_OES: u32 = 0x8D61;
+
+/// Returns the byte size of a single OpenGL ES pixel component type.
+/// `GL_HALF_FLOAT_OES` (`0x8D61`) is 2 bytes per component.
+pub fn gl_type_byte_size(pixel_type: u32) -> usize {
+    match pixel_type {
+        0x1400 | 0x1401 => 1,                         // GL_BYTE, GL_UNSIGNED_BYTE
+        0x1402 | 0x1403 | GL_HALF_FLOAT_OES | 0x140B => 2, // GL_SHORT, GL_UNSIGNED_SHORT, GL_HALF_FLOAT_OES, GL_HALF_FLOAT
+        0x1404 | 0x1405 | 0x1406 | 0x140C => 4,       // GL_INT, GL_UNSIGNED_INT, GL_FLOAT, GL_FIXED
+        _ => 1,
+    }
+}
 
 pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
@@ -254,6 +266,65 @@ pub enum GlesFuncId {
     GlBindAttribLocation                    = 124,
     GlCompressedTexImage2D                  = 125,
     GlGenerateMipmap                        = 126,
+    GlMapBufferOES                          = 127,
+    GlUnmapBufferOES                        = 128,
+    GlMapBufferRange                        = 129,
+    GlGetUniformBlockIndex                  = 130,
+    GlGetActiveUniformBlockiv               = 131,
+    GlGetActiveUniformBlockName             = 132,
+    GlGetActiveUniformsiv                   = 133,
+    GlGetFixedv                             = 134,
+    GlUnsupportedExtensionStub              = 135,
+    GlGenVertexArrays                       = 136,
+    GlDeleteVertexArrays                    = 137,
+    GlBindVertexArray                       = 138,
+    GlGetStringi                            = 139,
+    GlVertexAttribIPointer                  = 140,
+    GlDrawArraysInstanced                   = 141,
+    GlDrawElementsInstanced                 = 142,
+    GlFlushMappedBufferRange                = 143,
+    GlGetBufferPointerv                     = 144,
+    GlTexSubImage2D                         = 145,
+    GlCompressedTexSubImage2D               = 146,
+    GlCopyTexImage2D                        = 147,
+    GlTexStorage2D                          = 148,
+    GlTexImage3D                            = 149,
+    GlCompressedTexImage3D                  = 150,
+    GlGetProgramBinary                      = 151,
+    GlProgramBinary                         = 152,
+    GlDrawElementsBaseVertexOES             = 153,
+    GlDrawElementsInstancedBaseVertexOES    = 154,
+    GlCreateShaderProgramv                  = 155,
+    GlBlitFramebuffer                       = 156,
+    GlDrawBuffers                           = 157,
+    GlFenceSync                             = 158,
+    GlDeleteSync                            = 159,
+    GlGetVertexAttribPointerv               = 160,
+    GlIsVertexArray                         = 161,
+    GlTransformFeedbackVaryings             = 162,
+    GlGetUniformIndices                     = 163,
+    GlMultiDrawElementsEXT                  = 164,
+    GlExtGetBufferPointervQCOM              = 165,
+    GlGenQueriesEXT                         = 166,
+    GlDeleteQueriesEXT                      = 167,
+    GlBeginQueryEXT                         = 168,
+    GlEndQueryEXT                           = 169,
+    GlGetQueryObjectui64vEXT                = 170,
+    GlDiscardFramebufferEXT                 = 171,
+    GlCopyImageSubDataOES                   = 172,
+    GlPatchParameteriOES                    = 173,
+    GlBlendBarrierKHR                       = 174,
+    GlDebugMessageControlKHR                = 175,
+    GlDebugMessageInsertKHR                 = 176,
+    GlDebugMessageCallbackKHR               = 177,
+    GlObjectLabelKHR                        = 178,
+    GlPushDebugGroupKHR                     = 179,
+    GlPopDebugGroupKHR                      = 180,
+    EglGetConfigs                           = 181,
+    EglQueryContext                         = 182,
+    GlBlendFuncSeparate                     = 183,
+    GlBlendEquation                         = 184,
+    GlBlendEquationSeparate                 = 185,
 }
 
 impl GlesFuncId {
@@ -392,10 +463,136 @@ impl GlesFuncId {
             124 => Some(Self::GlBindAttribLocation),
             125 => Some(Self::GlCompressedTexImage2D),
             126 => Some(Self::GlGenerateMipmap),
+            127 => Some(Self::GlMapBufferOES),
+            128 => Some(Self::GlUnmapBufferOES),
+            129 => Some(Self::GlMapBufferRange),
+            130 => Some(Self::GlGetUniformBlockIndex),
+            131 => Some(Self::GlGetActiveUniformBlockiv),
+            132 => Some(Self::GlGetActiveUniformBlockName),
+            133 => Some(Self::GlGetActiveUniformsiv),
+            134 => Some(Self::GlGetFixedv),
+            135 => Some(Self::GlUnsupportedExtensionStub),
+            136 => Some(Self::GlGenVertexArrays),
+            137 => Some(Self::GlDeleteVertexArrays),
+            138 => Some(Self::GlBindVertexArray),
+            139 => Some(Self::GlGetStringi),
+            140 => Some(Self::GlVertexAttribIPointer),
+            141 => Some(Self::GlDrawArraysInstanced),
+            142 => Some(Self::GlDrawElementsInstanced),
+            143 => Some(Self::GlFlushMappedBufferRange),
+            144 => Some(Self::GlGetBufferPointerv),
+            145 => Some(Self::GlTexSubImage2D),
+            146 => Some(Self::GlCompressedTexSubImage2D),
+            147 => Some(Self::GlCopyTexImage2D),
+            148 => Some(Self::GlTexStorage2D),
+            149 => Some(Self::GlTexImage3D),
+            150 => Some(Self::GlCompressedTexImage3D),
+            151 => Some(Self::GlGetProgramBinary),
+            152 => Some(Self::GlProgramBinary),
+            153 => Some(Self::GlDrawElementsBaseVertexOES),
+            154 => Some(Self::GlDrawElementsInstancedBaseVertexOES),
+            155 => Some(Self::GlCreateShaderProgramv),
+            156 => Some(Self::GlBlitFramebuffer),
+            157 => Some(Self::GlDrawBuffers),
+            158 => Some(Self::GlFenceSync),
+            159 => Some(Self::GlDeleteSync),
+            160 => Some(Self::GlGetVertexAttribPointerv),
+            161 => Some(Self::GlIsVertexArray),
+            162 => Some(Self::GlTransformFeedbackVaryings),
+            163 => Some(Self::GlGetUniformIndices),
+            164 => Some(Self::GlMultiDrawElementsEXT),
+            165 => Some(Self::GlExtGetBufferPointervQCOM),
+            166 => Some(Self::GlGenQueriesEXT),
+            167 => Some(Self::GlDeleteQueriesEXT),
+            168 => Some(Self::GlBeginQueryEXT),
+            169 => Some(Self::GlEndQueryEXT),
+            170 => Some(Self::GlGetQueryObjectui64vEXT),
+            171 => Some(Self::GlDiscardFramebufferEXT),
+            172 => Some(Self::GlCopyImageSubDataOES),
+            173 => Some(Self::GlPatchParameteriOES),
+            174 => Some(Self::GlBlendBarrierKHR),
+            175 => Some(Self::GlDebugMessageControlKHR),
+            176 => Some(Self::GlDebugMessageInsertKHR),
+            177 => Some(Self::GlDebugMessageCallbackKHR),
+            178 => Some(Self::GlObjectLabelKHR),
+            179 => Some(Self::GlPushDebugGroupKHR),
+            180 => Some(Self::GlPopDebugGroupKHR),
+            181 => Some(Self::EglGetConfigs),
+            182 => Some(Self::EglQueryContext),
+            183 => Some(Self::GlBlendFuncSeparate),
+            184 => Some(Self::GlBlendEquation),
+            185 => Some(Self::GlBlendEquationSeparate),
 
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedBufferState {
+    pub target: u32,
+    pub buffer_id: u32,
+    pub guest_addr: u32,
+    pub capacity: u32,
+    pub offset: usize,
+    pub length: usize,
+    pub writable: bool,
+    pub flush_explicit: bool,
+}
+
+/// Returns the expected element count written by `glGetIntegerv`, `glGetFloatv`,
+/// or `glGetFixedv` for `pname`. Covers matrix-sized and bounding-box queries so
+/// guest buffer range checks cannot under-allocate.
+pub fn gl_get_value_count(pname: u32) -> usize {
+    match pname {
+        0x0BA6 | 0x0BA7 | 0x0BA8 => 16, // GL_MODELVIEW/PROJECTION/TEXTURE_MATRIX
+        0x898D | 0x898E | 0x898F => 16, // OES_matrix_get *_FLOAT_AS_INT_BITS_OES
+        0x92BE => 8,                    // GL_PRIMITIVE_BOUNDING_BOX
+        _ => 4,
+    }
+}
+
+/// Concatenates `glShaderSource` string slices into one contiguous UTF-8 buffer
+/// so mobile drivers never stumble over fragmented string arrays.
+pub fn join_shader_sources(
+    mem: &impl Memory,
+    count: i32,
+    string_arr_ptr: GuestAddr,
+    length_addr: u32,
+) -> Result<Option<Vec<u8>>, MemoryError> {
+    if count <= 0 || string_arr_ptr.as_u32() == 0 {
+        return Ok(None);
+    }
+    let mut joined = Vec::new();
+    let len_ptr = GuestAddr::new(length_addr);
+    for i in 0..(count as u32) {
+        let gstr = mem.read_u32(string_arr_ptr.add(i * 4))?;
+        if gstr == 0 {
+            continue;
+        }
+        let part_len = if length_addr != 0 {
+            mem.read_u32(len_ptr.add(i * 4))? as i32
+        } else {
+            -1
+        };
+        if part_len >= 0 {
+            let n = (part_len as usize).min(1024 * 1024);
+            let mut buf = vec![0u8; n];
+            mem.read_bytes(GuestAddr::new(gstr), &mut buf)?;
+            joined.extend_from_slice(&buf);
+        } else {
+            let mut cur = GuestAddr::new(gstr);
+            for _ in 0..(1024 * 1024) {
+                let b = mem.read_u8(cur)?;
+                if b == 0 {
+                    break;
+                }
+                joined.push(b);
+                cur = cur.add(1);
+            }
+        }
+    }
+    Ok(Some(joined))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,7 +685,7 @@ pub struct GlesBridge {
     pub string_heap_limit: GuestAddr,
 
     // Execution statistics & state
-    pub draw_calls: Vec<DrawCallRecord>,
+    pub draw_calls: std::collections::VecDeque<DrawCallRecord>,
     pub total_draw_calls: u64,
     pub clear_color: [f32; 4],
     pub viewport: [i32; 4],
@@ -529,6 +726,28 @@ pub struct GlesBridge {
     host_egl_strings: HashMap<u32, u32>,
     fallback_array_buffer: u32,
     fallback_element_buffer: u32,
+    pub fallback_pixel_pack_buffer: u32,
+    pub fallback_pixel_unpack_buffer: u32,
+    pub glcheck_enabled: bool,
+    pub glcheck_errors: std::collections::VecDeque<(String, u32)>,
+    pub guest_debug_callback: u32,
+    pub guest_debug_user_param: u32,
+    pub next_query_id: u32,
+    buffer_sizes: HashMap<(u32, u32), usize>,
+    mapped_buffers: HashMap<(u32, u32), MappedBufferState>,
+    staging_free: Vec<(u32, u32)>,
+    staging_region: Option<(u32, u32)>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    host_extensions_cache: Option<String>,
+    egl_proc_misses_first: Vec<String>,
+    egl_proc_misses_last: std::collections::VecDeque<String>,
+    egl_proc_miss_count: usize,
+    host_gl_indexed_strings: HashMap<(u32, u32), u32>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    host_fn_cache: [usize; 187],
+    current_vao: u32,
+    next_vao_id: u32,
+    vaos: std::collections::HashSet<u32>,
 }
 
 impl GlesBridge {
@@ -538,7 +757,7 @@ impl GlesBridge {
             symbol_table: HashMap::new(),
             string_heap,
             string_heap_limit: string_heap.add(0x10_0000),
-            draw_calls: Vec::with_capacity(64),
+            draw_calls: std::collections::VecDeque::with_capacity(64),
             total_draw_calls: 0,
             clear_color: [0.0; 4],
             viewport: [0; 4],
@@ -568,14 +787,77 @@ impl GlesBridge {
             host_egl_strings: HashMap::new(),
             fallback_array_buffer: 0,
             fallback_element_buffer: 0,
+            fallback_pixel_pack_buffer: 0,
+            fallback_pixel_unpack_buffer: 0,
+            glcheck_enabled: std::env::var("WALZER32_GLCHECK")
+                .is_ok_and(|v| !v.is_empty() && v != "0"),
+            glcheck_errors: std::collections::VecDeque::new(),
+            guest_debug_callback: 0,
+            guest_debug_user_param: 0,
+            next_query_id: 1,
+            buffer_sizes: HashMap::new(),
+            mapped_buffers: HashMap::new(),
+            staging_free: Vec::new(),
+            staging_region: None,
+            host_extensions_cache: None,
+            egl_proc_misses_first: Vec::new(),
+            egl_proc_misses_last: std::collections::VecDeque::new(),
+            egl_proc_miss_count: 0,
+            host_gl_indexed_strings: HashMap::new(),
+            host_fn_cache: [0; 187],
+            current_vao: 0,
+            next_vao_id: 1,
+            vaos: std::collections::HashSet::new(),
         };
 
         bridge.register_known_symbols();
         bridge
     }
 
+    #[cfg(target_os = "android")]
+    #[inline]
+    fn resolve_host_cached(&mut self, slot: usize, sym: &str) -> Option<RawFnPtr> {
+        let cached = self.host_fn_cache[slot];
+        if cached == 1 {
+            return None;
+        }
+        if cached != 0 {
+            return Some(cached as RawFnPtr);
+        }
+        match self.host.resolve(sym) {
+            Some(fp) => {
+                self.host_fn_cache[slot] = fp as usize;
+                Some(fp)
+            }
+            None => {
+                self.host_fn_cache[slot] = 1;
+                None
+            }
+        }
+    }
+
     pub fn resolve_host_symbol(&mut self, name: &str) -> Option<RawFnPtr> {
         self.host.resolve(name)
+    }
+
+    pub fn egl_proc_misses(&self) -> (usize, &[String], &std::collections::VecDeque<String>) {
+        (
+            self.egl_proc_miss_count,
+            &self.egl_proc_misses_first,
+            &self.egl_proc_misses_last,
+        )
+    }
+
+    fn record_egl_proc_miss(&mut self, name: &str) {
+        self.egl_proc_miss_count = self.egl_proc_miss_count.saturating_add(1);
+        if self.egl_proc_misses_first.len() < 8 {
+            self.egl_proc_misses_first.push(name.to_string());
+        } else {
+            if self.egl_proc_misses_last.len() == 8 {
+                self.egl_proc_misses_last.pop_front();
+            }
+            self.egl_proc_misses_last.push_back(name.to_string());
+        }
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -629,39 +911,240 @@ impl GlesBridge {
     }
 
     fn read_guest_cstring(&self, mem: &impl Memory, ptr: GuestAddr) -> Result<String, MemoryError> {
-        if ptr.as_u32() == 0 {
-            return Ok(String::new());
+        walzer32_core::read_guest_cstring(mem, ptr, 4096)
+    }
+
+    #[inline]
+    fn record_draw_call(&mut self, mode: u32, first: i32, count: i32) {
+        self.total_draw_calls += 1;
+        if self.draw_calls.len() >= 64 {
+            self.draw_calls.pop_front();
         }
-        let mut bytes = Vec::new();
-        let mut cur = ptr;
-        for _ in 0..4096 {
-            let b = mem.read_u8(cur)?;
-            if b == 0 {
-                break;
-            }
-            bytes.push(b);
-            cur = cur.add(1);
-        }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        self.draw_calls.push_back(DrawCallRecord {
+            mode,
+            first,
+            count,
+            texture: self.current_texture_2d,
+        });
     }
 
     fn alloc_guest_string(&mut self, mem: &mut impl Memory, bytes_with_nul: &[u8]) -> Result<u32, MemoryError> {
-        let needed = if bytes_with_nul.ends_with(&[0]) {
-            bytes_with_nul.len() as u32
-        } else {
-            bytes_with_nul.len() as u32 + 1
+        let len_u32 = match u32::try_from(bytes_with_nul.len()) {
+            Ok(v) => v,
+            Err(_) => return Ok(0),
         };
-        let aligned = (needed + 3) & !3;
-        if self.string_heap.add(aligned) > self.string_heap_limit {
+        let needed = if bytes_with_nul.ends_with(&[0]) {
+            len_u32
+        } else {
+            match len_u32.checked_add(1) {
+                Some(v) => v,
+                None => return Ok(0),
+            }
+        };
+        let Some(aligned) = needed.checked_add(3).map(|v| v & !3) else {
+            return Ok(0);
+        };
+        let Some(end) = self.string_heap.as_u32().checked_add(aligned) else {
+            return Ok(0);
+        };
+        if end > self.string_heap_limit.as_u32() {
             return Ok(0);
         }
         let addr = self.string_heap;
         mem.write_bytes(addr, bytes_with_nul)?;
         if !bytes_with_nul.ends_with(&[0]) {
-            mem.write_u8(addr.add(bytes_with_nul.len() as u32), 0)?;
+            mem.write_u8(addr.add(len_u32), 0)?;
         }
-        self.string_heap = addr.add(aligned);
+        self.string_heap = GuestAddr::new(end);
         Ok(addr.as_u32())
+    }
+
+    /// Configures a dedicated guest memory range for `glMapBufferOES`/`glMapBufferRange`
+    /// staging cells (optional; falls back to the capped `string_heap` slice).
+    pub fn set_staging_region(&mut self, base: GuestAddr, size: u32) {
+        self.staging_region = Some((base.as_u32(), base.as_u32().saturating_add(size)));
+        self.staging_free.clear();
+    }
+
+    fn alloc_staging(&mut self, size: usize) -> Option<(u32, u32)> {
+        const MAX_STAGING_BYTES: usize = 256 * 1024;
+        if size == 0 || size > MAX_STAGING_BYTES {
+            return None;
+        }
+        let aligned = ((size as u32) + 15) & !15;
+        if let Some(pos) = self.staging_free.iter().position(|&(_, cap)| cap >= aligned) {
+            return Some(self.staging_free.swap_remove(pos));
+        }
+        if let Some((cur, limit)) = self.staging_region.as_mut() {
+            let end = cur.checked_add(aligned)?;
+            if end <= *limit {
+                let addr = *cur;
+                *cur = end;
+                return Some((addr, aligned));
+            }
+            return None;
+        }
+        let end = self.string_heap.as_u32().checked_add(aligned)?;
+        if end <= self.string_heap_limit.as_u32() {
+            let addr = self.string_heap.as_u32();
+            self.string_heap = GuestAddr::new(end);
+            return Some((addr, aligned));
+        }
+        None
+    }
+
+    fn free_staging(&mut self, addr: u32, cap: u32) {
+        const MAX_FREE_BLOCKS: usize = 64;
+        if addr == 0 || cap == 0 {
+            return;
+        }
+        // Coalesce contiguous freed cells so repeated map/unmap cycles do not fragment
+        // the staging pool or push unbounded entries onto `staging_free`.
+        let mut start = addr;
+        let mut size = cap;
+        let mut i = 0;
+        while i < self.staging_free.len() {
+            let (a, c) = self.staging_free[i];
+            if a.saturating_add(c) == start {
+                start = a;
+                size = size.saturating_add(c);
+                self.staging_free.swap_remove(i);
+            } else if start.saturating_add(size) == a {
+                size = size.saturating_add(c);
+                self.staging_free.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if self.staging_free.len() < MAX_FREE_BLOCKS {
+            self.staging_free.push((start, size));
+        }
+    }
+
+    fn map_key(&self, cpu: &walzer32_core::CpuState, target: u32) -> (u32, (u32, u32)) {
+        let group_id = self.current_share_group_id(cpu);
+        let buf_id = self.current_bound_buffer(cpu, target);
+        let key_id = if buf_id != 0 { buf_id } else { 0x8000_0000 | target };
+        (buf_id, (group_id, key_id))
+    }
+
+    fn release_deleted_buffer_mappings(&mut self, group_id: u32, ids: &[u32]) {
+        for &id in ids {
+            self.buffer_sizes.remove(&(group_id, id));
+            if let Some(m) = self.mapped_buffers.remove(&(group_id, id)) {
+                self.free_staging(m.guest_addr, m.capacity);
+            }
+        }
+    }
+
+    /// Maps compressed formats that will be decoded in software to a valid
+    /// RGBA immutable texture storage format so subsequent `glTexSubImage2D`
+    /// RGBA uploads are accepted by the GPU driver.
+    pub fn storage_format_for_compressed(internal_format: u32, driver_supports: bool) -> u32 {
+        if driver_supports || crate::tex_decode::required_ext_for_compressed(internal_format).is_none() {
+            return internal_format;
+        }
+        if crate::tex_decode::is_srgb_compressed_format(internal_format) {
+            0x8C43 // GL_SRGB8_ALPHA8
+        } else {
+            0x8058 // GL_RGBA8
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn host_supports_compressed_format(&mut self, fmt: u32) -> bool {
+        match crate::tex_decode::required_ext_for_compressed(fmt) {
+            Some(ext) => self.host_supports_ext(ext),
+            None => true,
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn storage_format_for_upload(&mut self, internal_format: u32) -> u32 {
+        let supported = self.host_supports_compressed_format(internal_format);
+        Self::storage_format_for_compressed(internal_format, supported)
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_driver_buffer_binding(&mut self, cpu: &walzer32_core::CpuState, target: u32) -> u32 {
+        let pname = match target {
+            0x8892 => 0x8894u32, // GL_ARRAY_BUFFER_BINDING
+            0x8893 => 0x8895u32, // GL_ELEMENT_ARRAY_BUFFER_BINDING
+            _ => return self.current_bound_buffer(cpu, target),
+        };
+        if let Some(fp) = self.host.resolve("glGetIntegerv") {
+            let gf: extern "C" fn(u32, *mut i32) = unsafe { std::mem::transmute(fp) };
+            let mut bound: i32 = 0;
+            gf(pname, &mut bound);
+            let id = bound.max(0) as u32;
+            self.record_bind_buffer(cpu, target, id);
+            return id;
+        }
+        self.current_bound_buffer(cpu, target)
+    }
+
+    #[cfg(target_os = "android")]
+    fn resolve_host_blend_fn(&mut self, cpu: &walzer32_core::CpuState, base: &str, oes: &str) -> Option<RawFnPtr> {
+        let ctx_id = self.current_context_id(cpu);
+        let is_es1 = self.egl_contexts.get(&ctx_id).is_some_and(|c| c.client_version == 1);
+        if is_es1 {
+            self.host.resolve(oes).or_else(|| self.host.resolve(base))
+        } else {
+            self.host.resolve(base).or_else(|| self.host.resolve(oes))
+        }
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn guest_range_accessible(mem: &impl Memory, addr: u32, byte_len: usize) -> bool {
+        if addr == 0 || byte_len == 0 {
+            return false;
+        }
+        let Some(end_off) = (byte_len - 1).try_into().ok() else {
+            return false;
+        };
+        let Some(last) = addr.checked_add(end_off) else {
+            return false;
+        };
+        // Probe every 4 KiB page boundary so sparse unmapped holes in the middle fail safely.
+        let mut page = addr & !0xFFF;
+        let last_page = last & !0xFFF;
+        loop {
+            let probe = if page < addr { addr } else { page };
+            if mem.read_u8(GuestAddr::new(probe)).is_err() {
+                return false;
+            }
+            if page == last_page {
+                break;
+            }
+            match page.checked_add(0x1000) {
+                Some(next) => page = next,
+                None => return false,
+            }
+        }
+        mem.read_u8(GuestAddr::new(last)).is_ok()
+    }
+
+    #[cfg(target_os = "android")]
+    fn host_supports_ext(&mut self, ext_name: &str) -> bool {
+        if self.host_extensions_cache.is_none() {
+            let s = self
+                .host
+                .resolve("glGetString")
+                .map(|fp| {
+                    let f: extern "C" fn(u32) -> *const c_char = unsafe { std::mem::transmute(fp) };
+                    let p = f(GL_EXTENSIONS);
+                    if p.is_null() {
+                        String::new()
+                    } else {
+                        unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() }
+                    }
+                })
+                .unwrap_or_default();
+            self.host_extensions_cache = Some(s);
+        }
+        self.host_extensions_cache
+            .as_deref()
+            .is_some_and(|exts| exts.split_whitespace().any(|e| e == ext_name))
     }
 
     fn record_bind_buffer(&mut self, cpu: &walzer32_core::CpuState, target: u32, buffer: u32) {
@@ -669,6 +1152,10 @@ impl GlesBridge {
             self.fallback_array_buffer = buffer;
         } else if target == 0x8893 {
             self.fallback_element_buffer = buffer;
+        } else if target == 0x88EB {
+            self.fallback_pixel_pack_buffer = buffer;
+        } else if target == 0x88EC {
+            self.fallback_pixel_unpack_buffer = buffer;
         }
         let ctx_id = self.current_context_id(cpu);
         if let Some(ctx) = self.egl_contexts.get_mut(&ctx_id) {
@@ -693,8 +1180,72 @@ impl GlesBridge {
             self.fallback_array_buffer
         } else if target == 0x8893 {
             self.fallback_element_buffer
+        } else if target == 0x88EB {
+            self.fallback_pixel_pack_buffer
+        } else if target == 0x88EC {
+            self.fallback_pixel_unpack_buffer
         } else {
             0
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn resolve_pixel_ptr_const(
+        &self,
+        cpu: &walzer32_core::CpuState,
+        mem: &mut impl Memory,
+        pbo_target: u32,
+        addr: u32,
+    ) -> *const c_void {
+        if self.current_bound_buffer(cpu, pbo_target) != 0 {
+            addr as usize as *const c_void
+        } else {
+            Self::guest_ptr_const(mem, addr)
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn record_glcheck(&mut self, op: &str) {
+        if !self.glcheck_enabled {
+            return;
+        }
+        let err = self
+            .host
+            .resolve("glGetError")
+            .map(|fp| unsafe { std::mem::transmute::<RawFnPtr, extern "C" fn() -> u32>(fp)() })
+            .unwrap_or(0);
+        if err != 0 {
+            if self.glcheck_errors.len() >= 64 {
+                self.glcheck_errors.pop_front();
+            }
+            self.glcheck_errors.push_back((op.to_string(), err));
+            log_gles_warn(&format!("[glcheck] {op} -> glGetError=0x{err:04x}"));
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn log_glcheck_info_log(&mut self, op: &str, obj: u32, is_program: bool) {
+        if !self.glcheck_enabled {
+            return;
+        }
+        let (iv_sym, log_sym, status_enum) = if is_program {
+            ("glGetProgramiv", "glGetProgramInfoLog", 0x8B82u32) // GL_LINK_STATUS
+        } else {
+            ("glGetShaderiv", "glGetShaderInfoLog", 0x8B81u32) // GL_COMPILE_STATUS
+        };
+        let (Some(iv_fp), Some(log_fp)) = (self.host.resolve(iv_sym), self.host.resolve(log_sym)) else {
+            return;
+        };
+        let iv_f: extern "C" fn(u32, u32, *mut i32) = unsafe { std::mem::transmute(iv_fp) };
+        let log_f: extern "C" fn(u32, i32, *mut i32, *mut c_char) = unsafe { std::mem::transmute(log_fp) };
+        let mut status: i32 = 1;
+        iv_f(obj, status_enum, &mut status);
+        if status == 0 {
+            let mut buf = vec![0u8; 1024];
+            let mut len: i32 = 0;
+            log_f(obj, buf.len() as i32, &mut len, buf.as_mut_ptr() as *mut c_char);
+            let msg = String::from_utf8_lossy(&buf[..len.clamp(0, buf.len() as i32) as usize]);
+            log_gles_warn(&format!("[glcheck] {op}({obj}) failed: {msg}"));
         }
     }
 
@@ -719,6 +1270,8 @@ impl GlesBridge {
             ("eglReleaseThread", GlesFuncId::EglReleaseThread),
             ("eglGetProcAddress", GlesFuncId::EglGetProcAddress),
             ("eglGetConfigAttrib", GlesFuncId::EglGetConfigAttrib),
+            ("eglGetConfigs", GlesFuncId::EglGetConfigs),
+            ("eglQueryContext", GlesFuncId::EglQueryContext),
             ("eglQuerySurface", GlesFuncId::EglQuerySurface),
             ("eglCreateSyncKHR", GlesFuncId::EglCreateSyncKHR),
             ("eglClientWaitSyncKHR", GlesFuncId::EglClientWaitSyncKHR),
@@ -767,6 +1320,12 @@ impl GlesBridge {
             ("glEnable", GlesFuncId::GlEnable),
             ("glDisable", GlesFuncId::GlDisable),
             ("glBlendFunc", GlesFuncId::GlBlendFunc),
+            ("glBlendFuncSeparate", GlesFuncId::GlBlendFuncSeparate),
+            ("glBlendFuncSeparateOES", GlesFuncId::GlBlendFuncSeparate),
+            ("glBlendEquation", GlesFuncId::GlBlendEquation),
+            ("glBlendEquationOES", GlesFuncId::GlBlendEquation),
+            ("glBlendEquationSeparate", GlesFuncId::GlBlendEquationSeparate),
+            ("glBlendEquationSeparateOES", GlesFuncId::GlBlendEquationSeparate),
             ("glDepthFunc", GlesFuncId::GlDepthFunc),
             ("glDepthMask", GlesFuncId::GlDepthMask),
             ("glColorMask", GlesFuncId::GlColorMask),
@@ -837,6 +1396,81 @@ impl GlesBridge {
             ("glGenFramebuffersOES", GlesFuncId::GlGenFramebuffers),
             ("glFramebufferTexture2DOES", GlesFuncId::GlFramebufferTexture2D),
             ("glCheckFramebufferStatusOES", GlesFuncId::GlCheckFramebufferStatus),
+            ("glMapBufferOES", GlesFuncId::GlMapBufferOES),
+            ("glUnmapBufferOES", GlesFuncId::GlUnmapBufferOES),
+            ("glMapBufferRange", GlesFuncId::GlMapBufferRange),
+            ("glGetUniformBlockIndex", GlesFuncId::GlGetUniformBlockIndex),
+            ("glGetActiveUniformBlockiv", GlesFuncId::GlGetActiveUniformBlockiv),
+            ("glGetActiveUniformBlockName", GlesFuncId::GlGetActiveUniformBlockName),
+            ("glGetActiveUniformsiv", GlesFuncId::GlGetActiveUniformsiv),
+            ("glGetFixedv", GlesFuncId::GlGetFixedv),
+            ("glGenVertexArrays", GlesFuncId::GlGenVertexArrays),
+            ("glGenVertexArraysOES", GlesFuncId::GlGenVertexArrays),
+            ("glDeleteVertexArrays", GlesFuncId::GlDeleteVertexArrays),
+            ("glDeleteVertexArraysOES", GlesFuncId::GlDeleteVertexArrays),
+            ("glBindVertexArray", GlesFuncId::GlBindVertexArray),
+            ("glBindVertexArrayOES", GlesFuncId::GlBindVertexArray),
+            ("glGetStringi", GlesFuncId::GlGetStringi),
+            ("glVertexAttribIPointer", GlesFuncId::GlVertexAttribIPointer),
+            ("glDrawArraysInstanced", GlesFuncId::GlDrawArraysInstanced),
+            ("glDrawElementsInstanced", GlesFuncId::GlDrawElementsInstanced),
+            ("glFlushMappedBufferRange", GlesFuncId::GlFlushMappedBufferRange),
+            ("glFlushMappedBufferRangeEXT", GlesFuncId::GlFlushMappedBufferRange),
+            ("glMapBufferRangeEXT", GlesFuncId::GlMapBufferRange),
+            ("glGetBufferPointerv", GlesFuncId::GlGetBufferPointerv),
+            ("glGetBufferPointervOES", GlesFuncId::GlGetBufferPointerv),
+            ("glExtGetBufferPointervQCOM", GlesFuncId::GlExtGetBufferPointervQCOM),
+            ("glTexSubImage2D", GlesFuncId::GlTexSubImage2D),
+            ("glCompressedTexSubImage2D", GlesFuncId::GlCompressedTexSubImage2D),
+            ("glCopyTexImage2D", GlesFuncId::GlCopyTexImage2D),
+            ("glTexStorage2D", GlesFuncId::GlTexStorage2D),
+            ("glTexStorage2DEXT", GlesFuncId::GlTexStorage2D),
+            ("glTexImage3D", GlesFuncId::GlTexImage3D),
+            ("glTexImage3DOES", GlesFuncId::GlTexImage3D),
+            ("glCompressedTexImage3D", GlesFuncId::GlCompressedTexImage3D),
+            ("glCompressedTexImage3DOES", GlesFuncId::GlCompressedTexImage3D),
+            ("glGetProgramBinary", GlesFuncId::GlGetProgramBinary),
+            ("glGetProgramBinaryOES", GlesFuncId::GlGetProgramBinary),
+            ("glProgramBinary", GlesFuncId::GlProgramBinary),
+            ("glProgramBinaryOES", GlesFuncId::GlProgramBinary),
+            ("glDrawElementsBaseVertexOES", GlesFuncId::GlDrawElementsBaseVertexOES),
+            ("glDrawElementsBaseVertex", GlesFuncId::GlDrawElementsBaseVertexOES),
+            ("glDrawElementsInstancedBaseVertexOES", GlesFuncId::GlDrawElementsInstancedBaseVertexOES),
+            ("glDrawElementsInstancedBaseVertex", GlesFuncId::GlDrawElementsInstancedBaseVertexOES),
+            ("glCreateShaderProgramv", GlesFuncId::GlCreateShaderProgramv),
+            ("glCreateShaderProgramvEXT", GlesFuncId::GlCreateShaderProgramv),
+            ("glBlitFramebuffer", GlesFuncId::GlBlitFramebuffer),
+            ("glBlitFramebufferNV", GlesFuncId::GlBlitFramebuffer),
+            ("glDrawBuffers", GlesFuncId::GlDrawBuffers),
+            ("glDrawBuffersEXT", GlesFuncId::GlDrawBuffers),
+            ("glFenceSync", GlesFuncId::GlFenceSync),
+            ("glFenceSyncAPPLE", GlesFuncId::GlFenceSync),
+            ("glDeleteSync", GlesFuncId::GlDeleteSync),
+            ("glDeleteSyncAPPLE", GlesFuncId::GlDeleteSync),
+            ("glGetVertexAttribPointerv", GlesFuncId::GlGetVertexAttribPointerv),
+            ("glIsVertexArray", GlesFuncId::GlIsVertexArray),
+            ("glIsVertexArrayOES", GlesFuncId::GlIsVertexArray),
+            ("glTransformFeedbackVaryings", GlesFuncId::GlTransformFeedbackVaryings),
+            ("glGetUniformIndices", GlesFuncId::GlGetUniformIndices),
+            ("glMultiDrawElementsEXT", GlesFuncId::GlMultiDrawElementsEXT),
+            ("glGenQueriesEXT", GlesFuncId::GlGenQueriesEXT),
+            ("glDeleteQueriesEXT", GlesFuncId::GlDeleteQueriesEXT),
+            ("glBeginQueryEXT", GlesFuncId::GlBeginQueryEXT),
+            ("glEndQueryEXT", GlesFuncId::GlEndQueryEXT),
+            ("glGetQueryObjectui64vEXT", GlesFuncId::GlGetQueryObjectui64vEXT),
+            ("glDiscardFramebufferEXT", GlesFuncId::GlDiscardFramebufferEXT),
+            ("glCopyImageSubDataOES", GlesFuncId::GlCopyImageSubDataOES),
+            ("glPatchParameteriOES", GlesFuncId::GlPatchParameteriOES),
+            ("glBlendBarrierKHR", GlesFuncId::GlBlendBarrierKHR),
+            ("glDebugMessageControlKHR", GlesFuncId::GlDebugMessageControlKHR),
+            ("glDebugMessageInsertKHR", GlesFuncId::GlDebugMessageInsertKHR),
+            ("glDebugMessageCallbackKHR", GlesFuncId::GlDebugMessageCallbackKHR),
+            ("glObjectLabelKHR", GlesFuncId::GlObjectLabelKHR),
+            ("glLabelObjectEXT", GlesFuncId::GlObjectLabelKHR),
+            ("glPushDebugGroupKHR", GlesFuncId::GlPushDebugGroupKHR),
+            ("glPushGroupMarkerEXT", GlesFuncId::GlPushDebugGroupKHR),
+            ("glPopDebugGroupKHR", GlesFuncId::GlPopDebugGroupKHR),
+            ("glPopGroupMarkerEXT", GlesFuncId::GlPopDebugGroupKHR),
         ];
 
         for (name, id) in symbols {
@@ -847,136 +1481,12 @@ impl GlesBridge {
 
     /// Installs stub code into guest memory
     pub fn install_stubs(&self, mem: &mut impl Memory) -> Result<(), MemoryError> {
-        let all_ids = [
-            GlesFuncId::EglGetDisplay,
-            GlesFuncId::EglInitialize,
-            GlesFuncId::EglChooseConfig,
-            GlesFuncId::EglCreateWindowSurface,
-            GlesFuncId::EglCreateContext,
-            GlesFuncId::EglMakeCurrent,
-            GlesFuncId::EglSwapBuffers,
-            GlesFuncId::EglGetError,
-            GlesFuncId::EglTerminate,
-            GlesFuncId::EglQueryString,
-            GlesFuncId::EglCreatePbufferSurface,
-            GlesFuncId::EglDestroySurface,
-            GlesFuncId::EglDestroyContext,
-            GlesFuncId::EglGetCurrentContext,
-            GlesFuncId::EglGetCurrentSurface,
-            GlesFuncId::EglGetCurrentDisplay,
-            GlesFuncId::EglReleaseThread,
-            GlesFuncId::EglGetProcAddress,
-            GlesFuncId::EglGetConfigAttrib,
-            GlesFuncId::EglQuerySurface,
-            GlesFuncId::GlClearColor,
-            GlesFuncId::GlClearDepthf,
-            GlesFuncId::GlClear,
-            GlesFuncId::GlViewport,
-            GlesFuncId::GlScissor,
-            GlesFuncId::GlEnable,
-            GlesFuncId::GlDisable,
-            GlesFuncId::GlBlendFunc,
-            GlesFuncId::GlDepthFunc,
-            GlesFuncId::GlDepthMask,
-            GlesFuncId::GlColorMask,
-            GlesFuncId::GlCullFace,
-            GlesFuncId::GlFrontFace,
-            GlesFuncId::GlCreateShader,
-            GlesFuncId::GlDeleteShader,
-            GlesFuncId::GlShaderSource,
-            GlesFuncId::GlCompileShader,
-            GlesFuncId::GlGetShaderiv,
-            GlesFuncId::GlGetShaderInfoLog,
-            GlesFuncId::GlCreateProgram,
-            GlesFuncId::GlDeleteProgram,
-            GlesFuncId::GlAttachShader,
-            GlesFuncId::GlLinkProgram,
-            GlesFuncId::GlGetProgramiv,
-            GlesFuncId::GlGetProgramInfoLog,
-            GlesFuncId::GlUseProgram,
-            GlesFuncId::GlGenBuffers,
-            GlesFuncId::GlDeleteBuffers,
-            GlesFuncId::GlBindBuffer,
-            GlesFuncId::GlBufferData,
-            GlesFuncId::GlEnableVertexAttribArray,
-            GlesFuncId::GlDisableVertexAttribArray,
-            GlesFuncId::GlVertexAttribPointer,
-            GlesFuncId::GlDrawArrays,
-            GlesFuncId::GlDrawElements,
-            GlesFuncId::GlGenTextures,
-            GlesFuncId::GlDeleteTextures,
-            GlesFuncId::GlBindTexture,
-            GlesFuncId::GlTexImage2D,
-            GlesFuncId::GlTexParameteri,
-            GlesFuncId::GlPixelStorei,
-            GlesFuncId::GlActiveTexture,
-            GlesFuncId::GlGenFramebuffers,
-            GlesFuncId::GlDeleteFramebuffers,
-            GlesFuncId::GlBindFramebuffer,
-            GlesFuncId::GlFramebufferTexture2D,
-            GlesFuncId::GlCheckFramebufferStatus,
-            GlesFuncId::GlGetString,
-            GlesFuncId::GlGetIntegerv,
-            GlesFuncId::GlGetUniformLocation,
-            GlesFuncId::GlGetAttribLocation,
-            GlesFuncId::GlUniform1i,
-            GlesFuncId::GlUniform1f,
-            GlesFuncId::GlUniform2f,
-            GlesFuncId::GlUniform3f,
-            GlesFuncId::GlUniform4f,
-            GlesFuncId::GlUniform2fv,
-            GlesFuncId::GlUniform3fv,
-            GlesFuncId::GlUniform4fv,
-            GlesFuncId::GlUniformMatrix4fv,
-            GlesFuncId::GlGetError,
-            GlesFuncId::EglCreateSyncKHR,
-            GlesFuncId::EglClientWaitSyncKHR,
-            GlesFuncId::EglDestroySyncKHR,
-            GlesFuncId::EglGetSyncAttribKHR,
-            GlesFuncId::EglWaitSyncKHR,
-            GlesFuncId::GlMatrixMode,
-            GlesFuncId::GlLoadIdentity,
-            GlesFuncId::GlLoadMatrixf,
-            GlesFuncId::GlPushMatrix,
-            GlesFuncId::GlPopMatrix,
-            GlesFuncId::GlOrthof,
-            GlesFuncId::GlFrustumf,
-            GlesFuncId::GlTranslatef,
-            GlesFuncId::GlScalef,
-            GlesFuncId::GlRotatef,
-            GlesFuncId::GlEnableClientState,
-            GlesFuncId::GlDisableClientState,
-            GlesFuncId::GlVertexPointer,
-            GlesFuncId::GlColorPointer,
-            GlesFuncId::GlTexCoordPointer,
-            GlesFuncId::GlNormalPointer,
-            GlesFuncId::GlAlphaFunc,
-            GlesFuncId::GlColor4f,
-            GlesFuncId::GlColor4ub,
-            GlesFuncId::GlClientActiveTexture,
-            GlesFuncId::GlShadeModel,
-            GlesFuncId::GlTexEnvf,
-            GlesFuncId::GlTexEnvi,
-            GlesFuncId::GlLightf,
-            GlesFuncId::GlLightfv,
-            GlesFuncId::GlMaterialf,
-            GlesFuncId::GlMaterialfv,
-            GlesFuncId::GlFogf,
-            GlesFuncId::GlFogfv,
-            GlesFuncId::GlGetFloatv,
-            GlesFuncId::GlIsEnabled,
-            GlesFuncId::GlIsTexture,
-            GlesFuncId::GlLineWidth,
-            GlesFuncId::GlMultMatrixf,
-            GlesFuncId::GlPointSize,
-            GlesFuncId::GlPointSizePointerOES,
-            GlesFuncId::GlReadPixels,
-            GlesFuncId::GlBindAttribLocation,
-            GlesFuncId::GlCompressedTexImage2D,
-            GlesFuncId::GlGenerateMipmap,
-        ];
-
-        for &id in &all_ids {
+        // Derived directly from `GlesFuncId::from_u32` so every registered variant
+        // automatically receives an SVC stub without maintaining a separate list.
+        for id_raw in 1..=185u32 {
+            let Some(id) = GlesFuncId::from_u32(id_raw) else {
+                continue;
+            };
             let addr = self.stub_base.add((id as u32) * 8);
             let svc_code = 0xEF00_0000 | (GLES_SVC_MAGIC | (id as u32));
             let bx_lr = 0xE12F_FF1E;
@@ -1294,8 +1804,57 @@ impl GlesBridge {
                     cpu.set_reg(Reg::R0, 0);
                 } else {
                     let name = self.read_guest_cstring(mem, proc_ptr)?;
-                    let resolved = self.symbol_table.get(name.as_str()).copied().map(|a| a.as_u32()).unwrap_or(0);
-                    cpu.set_reg(Reg::R0, resolved);
+                    if let Some(&addr) = self.symbol_table.get(name.as_str()) {
+                        cpu.set_reg(Reg::R0, addr.as_u32());
+                    } else {
+                        self.record_egl_proc_miss(&name);
+                        let fallback = if name.starts_with("gl") {
+                            self.stub_base
+                                .add((GlesFuncId::GlUnsupportedExtensionStub as u32) * 8)
+                                .as_u32()
+                        } else {
+                            0
+                        };
+                        cpu.set_reg(Reg::R0, fallback);
+                    }
+                }
+            }
+            GlesFuncId::EglGetConfigs => {
+                let configs_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let config_size = cpu.reg(Reg::R2) as i32;
+                let num_config_ptr = GuestAddr::new(cpu.reg(Reg::R3));
+                if num_config_ptr.as_u32() == 0 {
+                    self.last_egl_error = 0x300C; // EGL_BAD_PARAMETER
+                    cpu.set_reg(Reg::R0, EGL_FALSE);
+                } else if configs_ptr.as_u32() == 0 {
+                    mem.write_u32(num_config_ptr, 1)?;
+                    cpu.set_reg(Reg::R0, EGL_TRUE);
+                } else if config_size <= 0 {
+                    mem.write_u32(num_config_ptr, 0)?;
+                    cpu.set_reg(Reg::R0, EGL_TRUE);
+                } else {
+                    mem.write_u32(configs_ptr, 1)?;
+                    mem.write_u32(num_config_ptr, 1)?;
+                    cpu.set_reg(Reg::R0, EGL_TRUE);
+                }
+            }
+            GlesFuncId::EglQueryContext => {
+                let ctx_id = cpu.reg(Reg::R1);
+                let attr = cpu.reg(Reg::R2);
+                let val_ptr = GuestAddr::new(cpu.reg(Reg::R3));
+                if let Some(ctx) = self.egl_contexts.get(&ctx_id) {
+                    if val_ptr.as_u32() != 0 {
+                        let val = match attr {
+                            EGL_CONTEXT_CLIENT_VERSION => ctx.client_version,
+                            0x3097 => 0x30A0, // EGL_CONTEXT_CLIENT_TYPE -> EGL_OPENGL_ES_API
+                            _ => 0,
+                        };
+                        mem.write_u32(val_ptr, val)?;
+                    }
+                    cpu.set_reg(Reg::R0, EGL_TRUE);
+                } else {
+                    self.last_egl_error = 0x3006; // EGL_BAD_CONTEXT
+                    cpu.set_reg(Reg::R0, EGL_FALSE);
                 }
             }
             GlesFuncId::EglGetConfigAttrib | GlesFuncId::EglQuerySurface => {
@@ -1464,6 +2023,10 @@ impl GlesBridge {
                 let buffer_id = self.current_bound_buffer(cpu, target);
 
                 if buffer_id != 0 {
+                    self.buffer_sizes.insert((group_id, buffer_id), size);
+                    if let Some(m) = self.mapped_buffers.remove(&(group_id, buffer_id)) {
+                        self.free_staging(m.guest_addr, m.capacity);
+                    }
                     let mut data = None;
                     if data_ptr.as_u32() != 0 && size > 0 {
                         let mut buf = vec![0u8; size];
@@ -1486,6 +2049,338 @@ impl GlesBridge {
                     }
                 }
             }
+            GlesFuncId::GlDeleteBuffers => {
+                let n = cpu.reg(Reg::R0);
+                let ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let group_id = self.current_share_group_id(cpu);
+                if n > 0 && ptr.as_u32() != 0 {
+                    let mut ids = Vec::with_capacity(n as usize);
+                    for i in 0..n {
+                        ids.push(mem.read_u32(ptr.add(i * 4))?);
+                    }
+                    if let Some(group) = self.share_groups.get_mut(&group_id) {
+                        for &id in &ids {
+                            group.buffers.remove(&id);
+                        }
+                    }
+                    self.release_deleted_buffer_mappings(group_id, &ids);
+                }
+            }
+            GlesFuncId::GlMapBufferOES => {
+                let target = cpu.reg(Reg::R0);
+                let access = cpu.reg(Reg::R1);
+                let (buf_id, key) = self.map_key(cpu, target);
+                let size = self.buffer_sizes.get(&(key.0, buf_id)).copied().unwrap_or(0);
+                let Some((addr, cap)) = self.alloc_staging(size) else {
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                };
+                if let Some(prev) = self.mapped_buffers.remove(&key) {
+                    self.free_staging(prev.guest_addr, prev.capacity);
+                }
+                let read = access == 0x88B8 || access == 0x88BA;
+                let writable = access == 0x88B9 || access == 0x88BA;
+                if read {
+                    let group_id = self.current_share_group_id(cpu);
+                    if let Some(buf) = self
+                        .share_groups
+                        .get(&group_id)
+                        .and_then(|g| g.buffers.get(&buf_id))
+                        .and_then(|b| b.data.as_deref())
+                    {
+                        let copy_len = buf.len().min(size);
+                        mem.write_bytes(GuestAddr::new(addr), &buf[..copy_len])?;
+                    }
+                }
+                self.mapped_buffers.insert(
+                    key,
+                    MappedBufferState {
+                        target,
+                        buffer_id: buf_id,
+                        guest_addr: addr,
+                        capacity: cap,
+                        offset: 0,
+                        length: size,
+                        writable,
+                        flush_explicit: false,
+                    },
+                );
+                cpu.set_reg(Reg::R0, addr);
+            }
+            GlesFuncId::GlMapBufferRange => {
+                let target = cpu.reg(Reg::R0);
+                let offset = cpu.reg(Reg::R1) as i32;
+                let length = cpu.reg(Reg::R2) as i32;
+                let access = cpu.reg(Reg::R3);
+                if offset < 0 || length <= 0 {
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                }
+                let (buf_id, key) = self.map_key(cpu, target);
+                let Some((addr, cap)) = self.alloc_staging(length as usize) else {
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                };
+                if let Some(prev) = self.mapped_buffers.remove(&key) {
+                    self.free_staging(prev.guest_addr, prev.capacity);
+                }
+                let read = (access & 0x0001) != 0;
+                let writable = (access & 0x0002) != 0;
+                let flush_explicit = (access & 0x0010) != 0;
+                if read {
+                    let group_id = self.current_share_group_id(cpu);
+                    if let Some(buf) = self
+                        .share_groups
+                        .get(&group_id)
+                        .and_then(|g| g.buffers.get(&buf_id))
+                        .and_then(|b| b.data.as_deref())
+                    {
+                        let start = (offset as usize).min(buf.len());
+                        let end = start.saturating_add(length as usize).min(buf.len());
+                        if end > start {
+                            mem.write_bytes(GuestAddr::new(addr), &buf[start..end])?;
+                        }
+                    }
+                }
+                self.mapped_buffers.insert(
+                    key,
+                    MappedBufferState {
+                        target,
+                        buffer_id: buf_id,
+                        guest_addr: addr,
+                        capacity: cap,
+                        offset: offset as usize,
+                        length: length as usize,
+                        writable,
+                        flush_explicit,
+                    },
+                );
+                cpu.set_reg(Reg::R0, addr);
+            }
+            GlesFuncId::GlUnmapBufferOES => {
+                let target = cpu.reg(Reg::R0);
+                let (_buf_id, key) = self.map_key(cpu, target);
+                let Some(mapped) = self.mapped_buffers.remove(&key) else {
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                };
+                if mapped.writable && !mapped.flush_explicit && mapped.length > 0 {
+                    let mut tmp = vec![0u8; mapped.length];
+                    mem.read_bytes(GuestAddr::new(mapped.guest_addr), &mut tmp)?;
+                    let group_id = self.current_share_group_id(cpu);
+                    if let Some(buf_state) = self
+                        .share_groups
+                        .get_mut(&group_id)
+                        .and_then(|g| g.buffers.get_mut(&mapped.buffer_id))
+                    {
+                        let data = buf_state.data.get_or_insert_with(|| vec![0u8; buf_state.size]);
+                        let end = mapped.offset.saturating_add(mapped.length);
+                        if data.len() < end {
+                            data.resize(end, 0);
+                        }
+                        data[mapped.offset..end].copy_from_slice(&tmp);
+                    }
+                }
+                self.free_staging(mapped.guest_addr, mapped.capacity);
+                cpu.set_reg(Reg::R0, 1);
+            }
+            GlesFuncId::GlGetUniformBlockIndex => {
+                cpu.set_reg(Reg::R0, 0xFFFF_FFFF); // GL_INVALID_INDEX
+            }
+            GlesFuncId::GlGetActiveUniformBlockiv
+            | GlesFuncId::GlGetActiveUniformBlockName
+            | GlesFuncId::GlGetActiveUniformsiv
+            | GlesFuncId::GlGetFixedv => {
+                // Stub leaves out-parameters untouched, matching GLES error/no-op semantics.
+            }
+            GlesFuncId::GlUnsupportedExtensionStub => {
+                cpu.set_reg(Reg::R0, 0);
+            }
+            GlesFuncId::GlGenVertexArrays => {
+                let n = cpu.reg(Reg::R0);
+                let ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                if ptr.as_u32() != 0 {
+                    for i in 0..n {
+                        let id = self.next_vao_id;
+                        self.next_vao_id = self.next_vao_id.wrapping_add(1).max(1);
+                        self.vaos.insert(id);
+                        mem.write_u32(ptr.add(i * 4), id)?;
+                    }
+                }
+            }
+            GlesFuncId::GlDeleteVertexArrays => {
+                let n = cpu.reg(Reg::R0);
+                let ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                if ptr.as_u32() != 0 {
+                    for i in 0..n {
+                        let id = mem.read_u32(ptr.add(i * 4))?;
+                        self.vaos.remove(&id);
+                        if self.current_vao == id {
+                            self.current_vao = 0;
+                        }
+                    }
+                }
+            }
+            GlesFuncId::GlBindVertexArray => {
+                self.current_vao = cpu.reg(Reg::R0);
+            }
+            GlesFuncId::GlGetStringi => {
+                let name = cpu.reg(Reg::R0);
+                let index = cpu.reg(Reg::R1);
+                if let Some(&cached) = self.host_gl_indexed_strings.get(&(name, index)) {
+                    cpu.set_reg(Reg::R0, cached);
+                } else if name == GL_EXTENSIONS {
+                    let exts = [
+                        b"GL_OES_compressed_ETC1_RGB8_texture\0".as_slice(),
+                        b"GL_IMG_texture_compression_pvrtc\0".as_slice(),
+                        b"GL_EXT_texture_compression_s3tc\0".as_slice(),
+                        b"GL_EXT_texture_compression_dxt1\0".as_slice(),
+                    ];
+                    if let Some(&bytes) = exts.get(index as usize) {
+                        let addr = self.alloc_guest_string(mem, bytes)?;
+                        self.host_gl_indexed_strings.insert((name, index), addr);
+                        cpu.set_reg(Reg::R0, addr);
+                    } else {
+                        cpu.set_reg(Reg::R0, 0);
+                    }
+                } else {
+                    cpu.set_reg(Reg::R0, 0);
+                }
+            }
+            GlesFuncId::GlVertexAttribIPointer => {}
+            GlesFuncId::GlDrawArraysInstanced => {
+                let mode = cpu.reg(Reg::R0);
+                let first = cpu.reg(Reg::R1) as i32;
+                let count = cpu.reg(Reg::R2) as i32;
+                self.record_draw_call(mode, first, count);
+            }
+            GlesFuncId::GlDrawElementsInstanced => {
+                let mode = cpu.reg(Reg::R0);
+                let count = cpu.reg(Reg::R1) as i32;
+                self.record_draw_call(mode, 0, count);
+            }
+            GlesFuncId::GlFlushMappedBufferRange => {
+                let target = cpu.reg(Reg::R0);
+                let offset = cpu.reg(Reg::R1) as i32;
+                let length = cpu.reg(Reg::R2) as i32;
+                if offset >= 0 && length > 0 {
+                    let (_buf_id, key) = self.map_key(cpu, target);
+                    if let Some(mapped) = self.mapped_buffers.get(&key).copied() {
+                        if mapped.writable {
+                            let off = offset as usize;
+                            let end = off.saturating_add(length as usize).min(mapped.length);
+                            if off < end {
+                                let len = end - off;
+                                let mut tmp = vec![0u8; len];
+                                mem.read_bytes(GuestAddr::new(mapped.guest_addr.wrapping_add(off as u32)), &mut tmp)?;
+                                let group_id = self.current_share_group_id(cpu);
+                                if let Some(buf_state) = self
+                                    .share_groups
+                                    .get_mut(&group_id)
+                                    .and_then(|g| g.buffers.get_mut(&mapped.buffer_id))
+                                {
+                                    let dst_start = mapped.offset.saturating_add(off);
+                                    let dst_end = dst_start.saturating_add(len);
+                                    let data = buf_state.data.get_or_insert_with(|| vec![0u8; buf_state.size]);
+                                    if data.len() < dst_end {
+                                        data.resize(dst_end, 0);
+                                    }
+                                    data[dst_start..dst_end].copy_from_slice(&tmp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            GlesFuncId::GlGetBufferPointerv | GlesFuncId::GlExtGetBufferPointervQCOM => {
+                let target = cpu.reg(Reg::R0);
+                let pname = cpu.reg(Reg::R1);
+                let params_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                if params_ptr.as_u32() != 0 && pname == 0x88BD {
+                    let (_buf_id, key) = self.map_key(cpu, target);
+                    let guest_addr = self.mapped_buffers.get(&key).map(|m| m.guest_addr).unwrap_or(0);
+                    mem.write_u32(params_ptr, guest_addr)?;
+                }
+            }
+            GlesFuncId::GlIsVertexArray => {
+                let id = cpu.reg(Reg::R0);
+                cpu.set_reg(Reg::R0, u32::from(self.vaos.contains(&id)));
+            }
+            GlesFuncId::GlGenQueriesEXT => {
+                let n = cpu.reg(Reg::R0);
+                let ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                if ptr.as_u32() != 0 {
+                    for i in 0..n {
+                        let id = self.next_query_id;
+                        self.next_query_id = self.next_query_id.wrapping_add(1).max(1);
+                        mem.write_u32(ptr.add(i * 4), id)?;
+                    }
+                }
+            }
+            GlesFuncId::GlGetQueryObjectui64vEXT => {
+                let params = GuestAddr::new(cpu.reg(Reg::R2));
+                if params.as_u32() != 0 {
+                    mem.write_u32(params, 0)?;
+                    mem.write_u32(params.add(4), 0)?;
+                }
+            }
+            GlesFuncId::GlGetProgramBinary => {
+                let len_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                if len_ptr.as_u32() != 0 {
+                    mem.write_u32(len_ptr, 0)?;
+                }
+            }
+            GlesFuncId::GlGetVertexAttribPointerv => {
+                let ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                if ptr.as_u32() != 0 {
+                    mem.write_u32(ptr, 0)?;
+                }
+            }
+            GlesFuncId::GlFenceSync => {
+                let id = self.next_resource_id;
+                self.next_resource_id += 1;
+                cpu.set_reg(Reg::R0, id);
+            }
+            GlesFuncId::GlCreateShaderProgramv => {
+                let id = self.next_resource_id;
+                self.next_resource_id += 1;
+                cpu.set_reg(Reg::R0, id);
+            }
+            GlesFuncId::GlDebugMessageCallbackKHR => {
+                // Never expose a guest callback address as a native host function pointer.
+                self.guest_debug_callback = cpu.reg(Reg::R0);
+                self.guest_debug_user_param = cpu.reg(Reg::R1);
+            }
+            GlesFuncId::GlTexSubImage2D
+            | GlesFuncId::GlCompressedTexSubImage2D
+            | GlesFuncId::GlCopyTexImage2D
+            | GlesFuncId::GlTexStorage2D
+            | GlesFuncId::GlTexImage3D
+            | GlesFuncId::GlCompressedTexImage3D
+            | GlesFuncId::GlProgramBinary
+            | GlesFuncId::GlDrawElementsBaseVertexOES
+            | GlesFuncId::GlDrawElementsInstancedBaseVertexOES
+            | GlesFuncId::GlBlitFramebuffer
+            | GlesFuncId::GlDrawBuffers
+            | GlesFuncId::GlDeleteSync
+            | GlesFuncId::GlTransformFeedbackVaryings
+            | GlesFuncId::GlGetUniformIndices
+            | GlesFuncId::GlMultiDrawElementsEXT
+            | GlesFuncId::GlDeleteQueriesEXT
+            | GlesFuncId::GlBeginQueryEXT
+            | GlesFuncId::GlEndQueryEXT
+            | GlesFuncId::GlDiscardFramebufferEXT
+            | GlesFuncId::GlCopyImageSubDataOES
+            | GlesFuncId::GlPatchParameteriOES
+            | GlesFuncId::GlBlendBarrierKHR
+            | GlesFuncId::GlDebugMessageControlKHR
+            | GlesFuncId::GlDebugMessageInsertKHR
+            | GlesFuncId::GlObjectLabelKHR
+            | GlesFuncId::GlPushDebugGroupKHR
+            | GlesFuncId::GlPopDebugGroupKHR
+            | GlesFuncId::GlBlendFuncSeparate
+            | GlesFuncId::GlBlendEquation
+            | GlesFuncId::GlBlendEquationSeparate => {}
             GlesFuncId::GlGenTextures => {
                 let n = cpu.reg(Reg::R0);
                 let ptr = GuestAddr::new(cpu.reg(Reg::R1));
@@ -1635,20 +2530,12 @@ impl GlesBridge {
                 let mode = cpu.reg(Reg::R0);
                 let first = cpu.reg(Reg::R1) as i32;
                 let count = cpu.reg(Reg::R2) as i32;
-                self.total_draw_calls += 1;
-                if self.draw_calls.len() >= 64 {
-                    self.draw_calls.remove(0);
-                }
-                self.draw_calls.push(DrawCallRecord { mode, first, count, texture: self.current_texture_2d });
+                self.record_draw_call(mode, first, count);
             }
             GlesFuncId::GlDrawElements => {
                 let mode = cpu.reg(Reg::R0);
                 let count = cpu.reg(Reg::R1) as i32;
-                self.total_draw_calls += 1;
-                if self.draw_calls.len() >= 64 {
-                    self.draw_calls.remove(0);
-                }
-                self.draw_calls.push(DrawCallRecord { mode, first: 0, count, texture: self.current_texture_2d });
+                self.record_draw_call(mode, 0, count);
             }
 
             // --- GLES Queries & Errors ---
@@ -1663,7 +2550,7 @@ impl GlesBridge {
                     GL_RENDERER => "Walzer32 Adreno/Mali Passthrough Engine\0",
                     GL_VERSION => "OpenGL ES 3.2 Walzer32\0",
                     GL_SHADING_LANGUAGE_VERSION => "OpenGL ES GLSL ES 3.20\0",
-                    GL_EXTENSIONS => "GL_OES_EGL_image GL_OES_EGL_sync GL_OES_texture_npot GL_EXT_texture_format_BGRA8888\0",
+                    GL_EXTENSIONS => "GL_OES_EGL_image GL_OES_EGL_sync GL_OES_texture_npot GL_EXT_texture_format_BGRA8888 GL_OES_compressed_ETC1_RGB8_texture GL_IMG_texture_compression_pvrtc\0",
                     _ => "Walzer32 Generic\0",
                 };
 
@@ -1859,8 +2746,15 @@ impl GlesBridge {
         mem: &mut impl Memory,
     ) -> Result<bool, MemoryError> {
         macro_rules! resolve_host {
+            ($slot:expr, $sym:literal, $ty:ty) => {{
+                let Some(fp) = self.resolve_host_cached($slot, $sym) else {
+                    log_gles_warn(&format!("resolve_host({}) returned None!", $sym));
+                    return Ok(false);
+                };
+                unsafe { std::mem::transmute::<RawFnPtr, $ty>(fp) }
+            }};
             ($sym:literal, $ty:ty) => {{
-                let Some(fp) = self.host.resolve($sym) else {
+                let Some(fp) = self.resolve_host_cached(func_id as usize, $sym) else {
                     log_gles_warn(&format!("resolve_host({}) returned None!", $sym));
                     return Ok(false);
                 };
@@ -2024,6 +2918,74 @@ impl GlesBridge {
                 let ok = f(host_dpy, host_surf);
                 self.egl_surfaces.remove(&guest_surf);
                 self.host_egl_handles.remove(&guest_surf);
+                cpu.set_reg(Reg::R0, ok);
+                Ok(true)
+            }
+            GlesFuncId::EglGetConfigs => {
+                let f = resolve_host!("eglGetConfigs", extern "C" fn(usize, *mut usize, i32, *mut i32) -> u32);
+                let host_dpy = self.resolve_host_egl_handle(cpu.reg(Reg::R0));
+                let configs_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                let config_size = cpu.reg(Reg::R2) as i32;
+                let num_ptr = GuestAddr::new(cpu.reg(Reg::R3));
+                if num_ptr.as_u32() == 0 {
+                    cpu.set_reg(Reg::R0, EGL_FALSE);
+                    return Ok(true);
+                }
+                let mut num: i32 = 0;
+                if configs_ptr.as_u32() == 0 || config_size <= 0 {
+                    let ok = f(host_dpy, std::ptr::null_mut(), config_size.max(0), &mut num);
+                    if ok == EGL_TRUE {
+                        mem.write_u32(num_ptr, num.max(0) as u32)?;
+                    }
+                    cpu.set_reg(Reg::R0, ok);
+                } else {
+                    let cap = (config_size as usize).min(256);
+                    let mut host_cfgs = vec![0usize; cap];
+                    let ok = f(host_dpy, host_cfgs.as_mut_ptr(), cap as i32, &mut num);
+                    if ok == EGL_TRUE {
+                        let count = num.max(0).min(cap as i32) as usize;
+                        for (i, &hcfg) in host_cfgs.iter().take(count).enumerate() {
+                            let guest_cfg = self.register_host_egl_handle(hcfg);
+                            mem.write_u32(configs_ptr.add((i as u32) * 4), guest_cfg)?;
+                        }
+                        mem.write_u32(num_ptr, count as u32)?;
+                    }
+                    cpu.set_reg(Reg::R0, ok);
+                }
+                Ok(true)
+            }
+            GlesFuncId::EglQueryContext => {
+                let f = resolve_host!("eglQueryContext", extern "C" fn(usize, usize, i32, *mut i32) -> u32);
+                let host_dpy = self.resolve_host_egl_handle(cpu.reg(Reg::R0));
+                let guest_ctx = cpu.reg(Reg::R1);
+                let host_ctx = self.resolve_host_egl_handle(guest_ctx);
+                let attr = cpu.reg(Reg::R2) as i32;
+                let val_ptr = GuestAddr::new(cpu.reg(Reg::R3));
+                let mut val: i32 = 0;
+                let ok = f(host_dpy, host_ctx, attr, &mut val);
+                if ok == EGL_TRUE && attr == EGL_CONTEXT_CLIENT_VERSION as i32 {
+                    // Report 3 only when the current driver GL_VERSION genuinely says ES 3.x
+                    // (Mali-G715 can return 2 from eglQueryContext for an ES 3.2 context).
+                    if guest_ctx == self.active_context
+                        && let Some(fp) = self.host.resolve("glGetString")
+                    {
+                        let gf: extern "C" fn(u32) -> *const c_char = unsafe { std::mem::transmute(fp) };
+                        let p = gf(0x1F02); // GL_VERSION
+                        if !p.is_null() {
+                            let ver = unsafe { CStr::from_ptr(p).to_string_lossy() };
+                            if ver.contains("OpenGL ES 3.") {
+                                val = 3;
+                            } else if ver.contains("OpenGL ES 2.") {
+                                val = 2;
+                            } else if ver.contains("OpenGL ES-CM 1.") || ver.contains("OpenGL ES 1.") {
+                                val = 1;
+                            }
+                        }
+                    }
+                }
+                if ok == EGL_TRUE && val_ptr.as_u32() != 0 {
+                    mem.write_u32(val_ptr, val as u32)?;
+                }
                 cpu.set_reg(Reg::R0, ok);
                 Ok(true)
             }
@@ -2324,6 +3286,27 @@ impl GlesBridge {
                 f(cpu.reg(Reg::R0), cpu.reg(Reg::R1));
                 Ok(true)
             }
+            GlesFuncId::GlBlendFuncSeparate => {
+                if let Some(fp) = self.resolve_host_blend_fn(cpu, "glBlendFuncSeparate", "glBlendFuncSeparateOES") {
+                    let f: extern "C" fn(u32, u32, u32, u32) = unsafe { std::mem::transmute(fp) };
+                    f(cpu.reg(Reg::R0), cpu.reg(Reg::R1), cpu.reg(Reg::R2), cpu.reg(Reg::R3));
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlBlendEquation => {
+                if let Some(fp) = self.resolve_host_blend_fn(cpu, "glBlendEquation", "glBlendEquationOES") {
+                    let f: extern "C" fn(u32) = unsafe { std::mem::transmute(fp) };
+                    f(cpu.reg(Reg::R0));
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlBlendEquationSeparate => {
+                if let Some(fp) = self.resolve_host_blend_fn(cpu, "glBlendEquationSeparate", "glBlendEquationSeparateOES") {
+                    let f: extern "C" fn(u32, u32) = unsafe { std::mem::transmute(fp) };
+                    f(cpu.reg(Reg::R0), cpu.reg(Reg::R1));
+                }
+                Ok(true)
+            }
             GlesFuncId::GlDepthFunc => {
                 let f = resolve_host!("glDepthFunc", extern "C" fn(u32));
                 f(cpu.reg(Reg::R0));
@@ -2375,20 +3358,19 @@ impl GlesBridge {
                 let count = cpu.reg(Reg::R1) as i32;
                 let string_arr_ptr = GuestAddr::new(cpu.reg(Reg::R2));
                 let length_addr = cpu.reg(Reg::R3);
-                if count > 0 && string_arr_ptr.as_u32() != 0 {
-                    let mut host_ptrs = Vec::with_capacity(count as usize);
-                    for i in 0..(count as u32) {
-                        let gstr = mem.read_u32(string_arr_ptr.add(i * 4))?;
-                        host_ptrs.push(Self::guest_ptr_const(mem, gstr));
-                    }
-                    let host_lengths = Self::guest_ptr_const(mem, length_addr) as *const i32;
-                    f(shader, count, host_ptrs.as_ptr(), host_lengths);
+                if let Some(joined) = join_shader_sources(mem, count, string_arr_ptr, length_addr)? {
+                    let ptr = joined.as_ptr() as *const c_void;
+                    let len = joined.len() as i32;
+                    f(shader, 1, &ptr, &len);
                 }
                 Ok(true)
             }
             GlesFuncId::GlCompileShader => {
                 let f = resolve_host!("glCompileShader", extern "C" fn(u32));
-                f(cpu.reg(Reg::R0));
+                let shader = cpu.reg(Reg::R0);
+                f(shader);
+                self.log_glcheck_info_log("glCompileShader", shader, false);
+                self.record_glcheck("glCompileShader");
                 Ok(true)
             }
             GlesFuncId::GlGetShaderiv => {
@@ -2425,7 +3407,10 @@ impl GlesBridge {
             }
             GlesFuncId::GlLinkProgram => {
                 let f = resolve_host!("glLinkProgram", extern "C" fn(u32));
-                f(cpu.reg(Reg::R0));
+                let prog = cpu.reg(Reg::R0);
+                f(prog);
+                self.log_glcheck_info_log("glLinkProgram", prog, true);
+                self.record_glcheck("glLinkProgram");
                 Ok(true)
             }
             GlesFuncId::GlGetProgramiv => {
@@ -2461,7 +3446,137 @@ impl GlesBridge {
             }
             GlesFuncId::GlDeleteBuffers => {
                 let f = resolve_host!("glDeleteBuffers", extern "C" fn(i32, *const u32));
-                Self::host_delete_ids(mem, cpu.reg(Reg::R0), GuestAddr::new(cpu.reg(Reg::R1)), f)?;
+                let n = cpu.reg(Reg::R0);
+                let ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                if n > 0 && ptr.as_u32() != 0 {
+                    let mut ids = Vec::with_capacity(n as usize);
+                    for i in 0..n {
+                        ids.push(mem.read_u32(ptr.add(i * 4))?);
+                    }
+                    let group_id = self.current_share_group_id(cpu);
+                    self.release_deleted_buffer_mappings(group_id, &ids);
+                    f(n as i32, ids.as_ptr());
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlMapBufferOES => {
+                let target = cpu.reg(Reg::R0);
+                let access = cpu.reg(Reg::R1);
+                let (buf_id, key) = self.map_key(cpu, target);
+                let size = self.buffer_sizes.get(&(key.0, buf_id)).copied().unwrap_or(0);
+                let Some((addr, cap)) = self.alloc_staging(size) else {
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                };
+                if let Some(prev) = self.mapped_buffers.remove(&key) {
+                    self.free_staging(prev.guest_addr, prev.capacity);
+                }
+                let read = access == 0x88B8 || access == 0x88BA;
+                let writable = access == 0x88B9 || access == 0x88BA;
+                if read && size > 0 {
+                    if let (Some(map_fp), Some(unmap_fp)) =
+                        (self.host.resolve("glMapBufferRange"), self.host.resolve("glUnmapBuffer"))
+                    {
+                        let map_f: extern "C" fn(u32, isize, isize, u32) -> *mut c_void =
+                            unsafe { std::mem::transmute(map_fp) };
+                        let unmap_f: extern "C" fn(u32) -> u8 =
+                            unsafe { std::mem::transmute(unmap_fp) };
+                        let host_p = map_f(target, 0, size as isize, 0x0001);
+                        if !host_p.is_null() {
+                            let dst = Self::guest_ptr(mem, addr) as *mut u8;
+                            if !dst.is_null() {
+                                unsafe { std::ptr::copy_nonoverlapping(host_p as *const u8, dst, size) };
+                            }
+                            unmap_f(target);
+                        }
+                    }
+                }
+                self.mapped_buffers.insert(
+                    key,
+                    MappedBufferState {
+                        target,
+                        buffer_id: buf_id,
+                        guest_addr: addr,
+                        capacity: cap,
+                        offset: 0,
+                        length: size,
+                        writable,
+                        flush_explicit: false,
+                    },
+                );
+                cpu.set_reg(Reg::R0, addr);
+                Ok(true)
+            }
+            GlesFuncId::GlMapBufferRange => {
+                let target = cpu.reg(Reg::R0);
+                let offset = cpu.reg(Reg::R1) as i32;
+                let length = cpu.reg(Reg::R2) as i32;
+                let access = cpu.reg(Reg::R3);
+                if offset < 0 || length <= 0 {
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                }
+                let (buf_id, key) = self.map_key(cpu, target);
+                let Some((addr, cap)) = self.alloc_staging(length as usize) else {
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                };
+                if let Some(prev) = self.mapped_buffers.remove(&key) {
+                    self.free_staging(prev.guest_addr, prev.capacity);
+                }
+                let read = (access & 0x0001) != 0;
+                let writable = (access & 0x0002) != 0;
+                let flush_explicit = (access & 0x0010) != 0;
+                if read {
+                    if let (Some(map_fp), Some(unmap_fp)) =
+                        (self.host.resolve("glMapBufferRange"), self.host.resolve("glUnmapBuffer"))
+                    {
+                        let map_f: extern "C" fn(u32, isize, isize, u32) -> *mut c_void =
+                            unsafe { std::mem::transmute(map_fp) };
+                        let unmap_f: extern "C" fn(u32) -> u8 =
+                            unsafe { std::mem::transmute(unmap_fp) };
+                        let host_p = map_f(target, offset as isize, length as isize, 0x0001);
+                        if !host_p.is_null() {
+                            let dst = Self::guest_ptr(mem, addr) as *mut u8;
+                            if !dst.is_null() {
+                                unsafe { std::ptr::copy_nonoverlapping(host_p as *const u8, dst, length as usize) };
+                            }
+                            unmap_f(target);
+                        }
+                    }
+                }
+                self.mapped_buffers.insert(
+                    key,
+                    MappedBufferState {
+                        target,
+                        buffer_id: buf_id,
+                        guest_addr: addr,
+                        capacity: cap,
+                        offset: offset as usize,
+                        length: length as usize,
+                        writable,
+                        flush_explicit,
+                    },
+                );
+                cpu.set_reg(Reg::R0, addr);
+                Ok(true)
+            }
+            GlesFuncId::GlUnmapBufferOES => {
+                let target = cpu.reg(Reg::R0);
+                let (_buf_id, key) = self.map_key(cpu, target);
+                let Some(mapped) = self.mapped_buffers.remove(&key) else {
+                    cpu.set_reg(Reg::R0, 0);
+                    return Ok(true);
+                };
+                if mapped.writable && !mapped.flush_explicit && mapped.length > 0 {
+                    let f = resolve_host!(186, "glBufferSubData", extern "C" fn(u32, isize, isize, *const c_void));
+                    let src = Self::guest_ptr_const(mem, mapped.guest_addr);
+                    if !src.is_null() {
+                        f(target, mapped.offset as isize, mapped.length as isize, src);
+                    }
+                }
+                self.free_staging(mapped.guest_addr, mapped.capacity);
+                cpu.set_reg(Reg::R0, 1);
                 Ok(true)
             }
             GlesFuncId::GlBindBuffer => {
@@ -2475,10 +3590,17 @@ impl GlesBridge {
             GlesFuncId::GlBufferData => {
                 let f = resolve_host!("glBufferData", extern "C" fn(u32, isize, *const c_void, u32));
                 let target = cpu.reg(Reg::R0);
-                let size = cpu.reg(Reg::R1) as isize;
+                let size_i32 = cpu.reg(Reg::R1) as i32;
                 let data_ptr = Self::guest_ptr_const(mem, cpu.reg(Reg::R2));
                 let usage = cpu.reg(Reg::R3);
-                f(target, size, data_ptr, usage);
+                let (buf_id, key) = self.map_key(cpu, target);
+                if buf_id != 0 && size_i32 >= 0 {
+                    self.buffer_sizes.insert((key.0, buf_id), size_i32 as usize);
+                }
+                if let Some(m) = self.mapped_buffers.remove(&key) {
+                    self.free_staging(m.guest_addr, m.capacity);
+                }
+                f(target, size_i32 as isize, data_ptr, usage);
                 Ok(true)
             }
             GlesFuncId::GlEnableVertexAttribArray => {
@@ -2503,7 +3625,7 @@ impl GlesBridge {
                 let sp = GuestAddr::new(cpu.sp());
                 let stride = mem.read_u32(sp)? as i32;
                 let pointer_val = mem.read_u32(sp.add(4))?;
-                let bound_vbo = self.current_bound_buffer(cpu, 0x8892);
+                let bound_vbo = self.sync_driver_buffer_binding(cpu, 0x8892);
                 let host_pointer = if bound_vbo != 0 {
                     pointer_val as usize as *const c_void
                 } else {
@@ -2517,7 +3639,7 @@ impl GlesBridge {
                 let mode = cpu.reg(Reg::R0);
                 let first = cpu.reg(Reg::R1) as i32;
                 let count = cpu.reg(Reg::R2) as i32;
-                if self.total_draw_calls < 12 {
+                if self.glcheck_enabled && self.total_draw_calls < 12 {
                     let mut col = [0.0f32; 4];
                     let mut mv = [0.0f32; 16];
                     if let Some(fp) = self.host.resolve("glGetFloatv") {
@@ -2539,7 +3661,7 @@ impl GlesBridge {
                     ));
                 }
                 f(mode, first, count);
-                if self.total_draw_calls < 12 {
+                if self.glcheck_enabled && self.total_draw_calls < 12 {
                     let err_after = self
                         .host
                         .resolve("glGetError")
@@ -2550,11 +3672,7 @@ impl GlesBridge {
                         self.total_draw_calls, mode, first, count, self.current_texture_2d, self.client_states, err_after
                     ));
                 }
-                self.total_draw_calls += 1;
-                if self.draw_calls.len() >= 64 {
-                    self.draw_calls.remove(0);
-                }
-                self.draw_calls.push(DrawCallRecord { mode, first, count, texture: self.current_texture_2d });
+                self.record_draw_call(mode, first, count);
                 Ok(true)
             }
             GlesFuncId::GlDrawElements => {
@@ -2563,35 +3681,14 @@ impl GlesBridge {
                 let count = cpu.reg(Reg::R1) as i32;
                 let ty = cpu.reg(Reg::R2);
                 let indices_val = cpu.reg(Reg::R3);
-                let bound_ebo = self.current_bound_buffer(cpu, 0x8893);
+                let bound_ebo = self.sync_driver_buffer_binding(cpu, 0x8893);
                 let host_indices = if bound_ebo != 0 {
                     indices_val as usize as *const c_void
                 } else {
                     Self::guest_ptr_const(mem, indices_val)
                 };
-                if self.total_draw_calls < 12 {
-                    let mut col = [0.0f32; 4];
-                    let mut mv = [0.0f32; 16];
-                    if let Some(fp) = self.host.resolve("glGetFloatv") {
-                        let gf: extern "C" fn(u32, *mut f32) = unsafe { std::mem::transmute(fp) };
-                        gf(0x0B00, col.as_mut_ptr());
-                        gf(0x0BA6, mv.as_mut_ptr());
-                    }
-                    let tex2d = self.host.resolve("glIsEnabled").map(|fp| {
-                        let ge: extern "C" fn(u32) -> u8 = unsafe { std::mem::transmute(fp) };
-                        ge(0x0DE1)
-                    }).unwrap_or(9);
-                    let mut idxs = [0u16; 6];
-                    for ii in 0..6u32 {
-                        idxs[ii as usize] = mem.read_u16(GuestAddr::new(indices_val + ii * 2)).unwrap_or(0);
-                    }
-                    log_gles_warn(&format!(
-                        "pre-DrawElements#{}: tex={}, tex2d={}, col={:.2?}, mv_t=({:.1},{:.1},{:.1}), idxs={:?}",
-                        self.total_draw_calls, self.current_texture_2d, tex2d, col, mv[12], mv[13], mv[14], idxs
-                    ));
-                }
                 f(mode, count, ty, host_indices);
-                if self.total_draw_calls < 12 {
+                if self.glcheck_enabled && self.total_draw_calls < 12 {
                     let err_after = self
                         .host
                         .resolve("glGetError")
@@ -2602,11 +3699,7 @@ impl GlesBridge {
                         self.total_draw_calls, mode, count, ty, indices_val, self.current_texture_2d, self.client_states, err_after
                     ));
                 }
-                self.total_draw_calls += 1;
-                if self.draw_calls.len() >= 64 {
-                    self.draw_calls.remove(0);
-                }
-                self.draw_calls.push(DrawCallRecord { mode, first: 0, count, texture: self.current_texture_2d });
+                self.record_draw_call(mode, 0, count);
                 Ok(true)
             }
 
@@ -2646,59 +3739,9 @@ impl GlesBridge {
                 let format = mem.read_u32(sp.add(8))?;
                 let pixel_type = mem.read_u32(sp.add(12))?;
                 let pixels_addr = mem.read_u32(sp.add(16))?;
-                let pixels = Self::guest_ptr_const(mem, pixels_addr);
-                static TEX_LOG_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let n_tex = TEX_LOG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let pixels = self.resolve_pixel_ptr_const(cpu, mem, 0x88EC, pixels_addr);
                 f(target, level, internal_format, width, height, border, format, pixel_type, pixels);
-                if n_tex < 20 {
-                    let mut sample = [0u8; 8];
-                    let mut center = [0u8; 4];
-                    let mut nonzero_rgb = 0usize;
-                    let mut nonzero_a = 0usize;
-                    let mut first_nz = (0usize, [0u8; 4]);
-                    if pixels_addr != 0 && width > 0 && height > 0 {
-                        let _ = mem.read_bytes(GuestAddr::new(pixels_addr), &mut sample);
-                        let bpp = match (format, pixel_type) {
-                            (_, 0x8033 | 0x8034 | 0x8363) => 2usize,
-                            (0x1907, 0x1401) => 3usize,
-                            (0x1908, 0x1401) => 4usize,
-                            (0x1906 | 0x1909, 0x1401) => 1usize,
-                            _ => 4usize,
-                        };
-                        let total = (width as usize) * (height as usize) * bpp;
-                        let mut full = vec![0u8; total.min(4 * 1024 * 1024)];
-                        if mem.read_bytes(GuestAddr::new(pixels_addr), &mut full).is_ok() {
-                            if bpp == 4 {
-                                let c_off = ((height as usize / 2) * (width as usize) + (width as usize / 2)) * 4;
-                                if c_off + 4 <= full.len() {
-                                    center.copy_from_slice(&full[c_off..c_off + 4]);
-                                }
-                                for (pi, px) in full.chunks_exact(4).enumerate() {
-                                    if px[0] != 0 || px[1] != 0 || px[2] != 0 {
-                                        nonzero_rgb += 1;
-                                        if first_nz.0 == 0 && (px[0] != 0 || px[1] != 0 || px[2] != 0 || px[3] != 0) {
-                                            first_nz = (pi + 1, [px[0], px[1], px[2], px[3]]);
-                                        }
-                                    }
-                                    if px[3] != 0 { nonzero_a += 1; }
-                                }
-                            } else {
-                                for &b in &full {
-                                    if b != 0 { nonzero_rgb += 1; }
-                                }
-                            }
-                        }
-                    }
-                    let err_after = self
-                        .host
-                        .resolve("glGetError")
-                        .map(|fp| unsafe { std::mem::transmute::<RawFnPtr, extern "C" fn() -> u32>(fp)() })
-                        .unwrap_or(0xFFFF);
-                    log_gles_warn(&format!(
-                        "glTexImage2D(tex={}, {}x{}, fmt=0x{:x}, type=0x{:x}, ptr=0x{:08x}, center={:?}, nz_rgb={}, nz_a={}, first_nz=@{}:{:?}, s={:02x?}) -> err=0x{:04x}",
-                        self.current_texture_2d, width, height, format, pixel_type, pixels_addr, center, nonzero_rgb, nonzero_a, first_nz.0, first_nz.1, sample, err_after
-                    ));
-                }
+                self.record_glcheck("glTexImage2D");
                 Ok(true)
             }
             GlesFuncId::GlTexParameteri => {
@@ -2763,8 +3806,29 @@ impl GlesBridge {
                     cpu.set_reg(Reg::R0, 0);
                 } else {
                     let bytes = unsafe { CStr::from_ptr(ptr).to_bytes_with_nul() };
-                    let addr = self.alloc_guest_string(mem, bytes)?;
-                    self.host_gl_strings.insert(name, addr);
+                    let addr = if name == GL_EXTENSIONS {
+                        let mut ext = String::from_utf8_lossy(&bytes[..bytes.len().saturating_sub(1)]).into_owned();
+                        for fallback in [
+                            "GL_OES_compressed_ETC1_RGB8_texture",
+                            "GL_IMG_texture_compression_pvrtc",
+                            "GL_EXT_texture_compression_s3tc",
+                            "GL_EXT_texture_compression_dxt1",
+                        ] {
+                            if !ext.split_whitespace().any(|e| e == fallback) {
+                                if !ext.is_empty() {
+                                    ext.push(' ');
+                                }
+                                ext.push_str(fallback);
+                            }
+                        }
+                        ext.push('\0');
+                        self.alloc_guest_string(mem, ext.as_bytes())?
+                    } else {
+                        self.alloc_guest_string(mem, bytes)?
+                    };
+                    if addr != 0 {
+                        self.host_gl_strings.insert(name, addr);
+                    }
                     cpu.set_reg(Reg::R0, addr);
                 }
                 Ok(true)
@@ -2772,9 +3836,268 @@ impl GlesBridge {
             GlesFuncId::GlGetIntegerv => {
                 let f = resolve_host!("glGetIntegerv", extern "C" fn(u32, *mut i32));
                 let pname = cpu.reg(Reg::R0);
-                let ptr = Self::guest_ptr(mem, cpu.reg(Reg::R1)) as *mut i32;
-                if !ptr.is_null() {
-                    f(pname, ptr);
+                let guest_addr = cpu.reg(Reg::R1);
+                let need_bytes = gl_get_value_count(pname) * 4;
+                if Self::guest_range_accessible(mem, guest_addr, need_bytes) {
+                    let ptr = Self::guest_ptr(mem, guest_addr) as *mut i32;
+                    if !ptr.is_null() {
+                        f(pname, ptr);
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGetFixedv => {
+                let f = resolve_host!("glGetFixedv", extern "C" fn(u32, *mut i32));
+                let pname = cpu.reg(Reg::R0);
+                let guest_addr = cpu.reg(Reg::R1);
+                let need_bytes = gl_get_value_count(pname) * 4;
+                if Self::guest_range_accessible(mem, guest_addr, need_bytes) {
+                    let ptr = Self::guest_ptr(mem, guest_addr) as *mut i32;
+                    if !ptr.is_null() {
+                        f(pname, ptr);
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlUnsupportedExtensionStub => {
+                cpu.set_reg(Reg::R0, 0);
+                Ok(true)
+            }
+            GlesFuncId::GlGenVertexArrays => {
+                let f = resolve_host!("glGenVertexArrays", extern "C" fn(i32, *mut u32));
+                Self::host_gen_ids(mem, cpu.reg(Reg::R0), GuestAddr::new(cpu.reg(Reg::R1)), f)?;
+                Ok(true)
+            }
+            GlesFuncId::GlDeleteVertexArrays => {
+                let f = resolve_host!("glDeleteVertexArrays", extern "C" fn(i32, *const u32));
+                Self::host_delete_ids(mem, cpu.reg(Reg::R0), GuestAddr::new(cpu.reg(Reg::R1)), f)?;
+                Ok(true)
+            }
+            GlesFuncId::GlBindVertexArray => {
+                let f = resolve_host!("glBindVertexArray", extern "C" fn(u32));
+                let array = cpu.reg(Reg::R0);
+                self.current_vao = array;
+                f(array);
+                let _ = self.sync_driver_buffer_binding(cpu, 0x8893);
+                let _ = self.sync_driver_buffer_binding(cpu, 0x8892);
+                Ok(true)
+            }
+            GlesFuncId::GlGetStringi => {
+                let name = cpu.reg(Reg::R0);
+                let index = cpu.reg(Reg::R1);
+                if let Some(&cached) = self.host_gl_indexed_strings.get(&(name, index)) {
+                    cpu.set_reg(Reg::R0, cached);
+                    return Ok(true);
+                }
+                let f = resolve_host!("glGetStringi", extern "C" fn(u32, u32) -> *const c_char);
+                let ptr = f(name, index);
+                if ptr.is_null() {
+                    if name == GL_EXTENSIONS {
+                        // Append software fallback extensions absent from the host driver list,
+                        // keeping `glGetStringi` consistent with `glGetString(GL_EXTENSIONS)`.
+                        let get_iv = resolve_host!(GlesFuncId::GlGetIntegerv as usize, "glGetIntegerv", extern "C" fn(u32, *mut i32));
+                        let mut num_ext: i32 = 0;
+                        get_iv(0x821D, &mut num_ext); // GL_NUM_EXTENSIONS
+                        let driver_count = num_ext.max(0) as u32;
+                        let mut extras: Vec<&'static [u8]> = Vec::new();
+                        for (ext_name, ext_cstr) in [
+                            ("GL_OES_compressed_ETC1_RGB8_texture", b"GL_OES_compressed_ETC1_RGB8_texture\0".as_slice()),
+                            ("GL_IMG_texture_compression_pvrtc", b"GL_IMG_texture_compression_pvrtc\0".as_slice()),
+                            ("GL_EXT_texture_compression_s3tc", b"GL_EXT_texture_compression_s3tc\0".as_slice()),
+                            ("GL_EXT_texture_compression_dxt1", b"GL_EXT_texture_compression_dxt1\0".as_slice()),
+                        ] {
+                            if !self.host_supports_ext(ext_name) {
+                                extras.push(ext_cstr);
+                            }
+                        }
+                        let extra_idx = index.saturating_sub(driver_count) as usize;
+                        if index >= driver_count && let Some(&bytes) = extras.get(extra_idx) {
+                            let addr = self.alloc_guest_string(mem, bytes)?;
+                            if addr != 0 {
+                                self.host_gl_indexed_strings.insert((name, index), addr);
+                            }
+                            cpu.set_reg(Reg::R0, addr);
+                            return Ok(true);
+                        }
+                    }
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    let bytes = unsafe { CStr::from_ptr(ptr).to_bytes_with_nul() };
+                    let addr = self.alloc_guest_string(mem, bytes)?;
+                    if addr != 0 {
+                        self.host_gl_indexed_strings.insert((name, index), addr);
+                    }
+                    cpu.set_reg(Reg::R0, addr);
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlVertexAttribIPointer => {
+                let f = resolve_host!(
+                    "glVertexAttribIPointer",
+                    extern "C" fn(u32, i32, u32, i32, *const c_void)
+                );
+                let index = cpu.reg(Reg::R0);
+                let size = cpu.reg(Reg::R1) as i32;
+                let ty = cpu.reg(Reg::R2);
+                let stride = cpu.reg(Reg::R3) as i32;
+                let ptr_val = mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(0);
+                let bound_vbo = self.current_bound_buffer(cpu, 0x8892);
+                let host_ptr = if bound_vbo != 0 {
+                    ptr_val as usize as *const c_void
+                } else {
+                    Self::guest_ptr_const(mem, ptr_val)
+                };
+                f(index, size, ty, stride, host_ptr);
+                Ok(true)
+            }
+            GlesFuncId::GlDrawArraysInstanced => {
+                let f = resolve_host!("glDrawArraysInstanced", extern "C" fn(u32, i32, i32, i32));
+                let mode = cpu.reg(Reg::R0);
+                let first = cpu.reg(Reg::R1) as i32;
+                let count = cpu.reg(Reg::R2) as i32;
+                let instance_count = cpu.reg(Reg::R3) as i32;
+                f(mode, first, count, instance_count);
+                self.record_draw_call(mode, first, count);
+                Ok(true)
+            }
+            GlesFuncId::GlDrawElementsInstanced => {
+                let f = resolve_host!(
+                    "glDrawElementsInstanced",
+                    extern "C" fn(u32, i32, u32, *const c_void, i32)
+                );
+                let mode = cpu.reg(Reg::R0);
+                let count = cpu.reg(Reg::R1) as i32;
+                let ty = cpu.reg(Reg::R2);
+                let indices_val = cpu.reg(Reg::R3);
+                let instance_count = mem.read_u32(GuestAddr::new(cpu.sp())).unwrap_or(0) as i32;
+                let bound_ebo = self.current_bound_buffer(cpu, 0x8893);
+                let host_ptr = if bound_ebo != 0 {
+                    indices_val as usize as *const c_void
+                } else {
+                    Self::guest_ptr_const(mem, indices_val)
+                };
+                f(mode, count, ty, host_ptr, instance_count);
+                self.record_draw_call(mode, 0, count);
+                Ok(true)
+            }
+            GlesFuncId::GlFlushMappedBufferRange => {
+                let target = cpu.reg(Reg::R0);
+                let offset = cpu.reg(Reg::R1) as i32;
+                let length = cpu.reg(Reg::R2) as i32;
+                if offset >= 0 && length > 0 {
+                    let (_buf_id, key) = self.map_key(cpu, target);
+                    if let Some(mapped) = self.mapped_buffers.get(&key).copied() {
+                        if mapped.writable {
+                            let off = offset as usize;
+                            let end = off.saturating_add(length as usize).min(mapped.length);
+                            if off < end {
+                                let len = end - off;
+                                let f = resolve_host!(186, "glBufferSubData", extern "C" fn(u32, isize, isize, *const c_void));
+                                let src = Self::guest_ptr_const(mem, mapped.guest_addr.wrapping_add(off as u32));
+                                if !src.is_null() {
+                                    f(target, (mapped.offset + off) as isize, len as isize, src);
+                                }
+                            }
+                        }
+                    } else if let Some(fp) = self
+                        .host
+                        .resolve("glFlushMappedBufferRange")
+                        .or_else(|| self.host.resolve("glFlushMappedBufferRangeEXT"))
+                    {
+                        let f: extern "C" fn(u32, isize, isize) = unsafe { std::mem::transmute(fp) };
+                        f(target, offset as isize, length as isize);
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGetBufferPointerv | GlesFuncId::GlExtGetBufferPointervQCOM => {
+                let target = cpu.reg(Reg::R0);
+                let pname = cpu.reg(Reg::R1);
+                let params_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                if params_ptr.as_u32() != 0 && pname == 0x88BD {
+                    let (_buf_id, key) = self.map_key(cpu, target);
+                    let guest_addr = self.mapped_buffers.get(&key).map(|m| m.guest_addr).unwrap_or(0);
+                    mem.write_u32(params_ptr, guest_addr)?;
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGetUniformBlockIndex => {
+                let f = resolve_host!("glGetUniformBlockIndex", extern "C" fn(u32, *const c_char) -> u32);
+                let prog = cpu.reg(Reg::R0);
+                let name_ptr = cpu.reg(Reg::R1);
+                if name_ptr == 0 {
+                    cpu.set_reg(Reg::R0, 0xFFFF_FFFF);
+                    return Ok(true);
+                }
+                let name = self.read_guest_cstring(mem, GuestAddr::new(name_ptr))?;
+                let idx = CString::new(name)
+                    .map(|c| f(prog, c.as_ptr()))
+                    .unwrap_or(0xFFFF_FFFF);
+                cpu.set_reg(Reg::R0, idx);
+                Ok(true)
+            }
+            GlesFuncId::GlGetActiveUniformBlockiv => {
+                let f = resolve_host!("glGetActiveUniformBlockiv", extern "C" fn(u32, u32, u32, *mut i32));
+                let prog = cpu.reg(Reg::R0);
+                let block_idx = cpu.reg(Reg::R1);
+                let pname = cpu.reg(Reg::R2);
+                let params_addr = cpu.reg(Reg::R3);
+                if Self::guest_range_accessible(mem, params_addr, 4) {
+                    let ptr = Self::guest_ptr(mem, params_addr) as *mut i32;
+                    if !ptr.is_null() {
+                        f(prog, block_idx, pname, ptr);
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGetActiveUniformBlockName => {
+                let f = resolve_host!(
+                    "glGetActiveUniformBlockName",
+                    extern "C" fn(u32, u32, i32, *mut i32, *mut c_char)
+                );
+                let prog = cpu.reg(Reg::R0);
+                let block_idx = cpu.reg(Reg::R1);
+                let buf_size = cpu.reg(Reg::R2) as i32;
+                let len_addr = cpu.reg(Reg::R3);
+                let sp = GuestAddr::new(cpu.sp());
+                let name_addr = mem.read_u32(sp)?;
+                let len_ptr = if len_addr != 0 && Self::guest_range_accessible(mem, len_addr, 4) {
+                    Self::guest_ptr(mem, len_addr) as *mut i32
+                } else {
+                    std::ptr::null_mut()
+                };
+                let name_ptr = if buf_size > 0 && Self::guest_range_accessible(mem, name_addr, buf_size as usize) {
+                    Self::guest_ptr(mem, name_addr) as *mut c_char
+                } else {
+                    std::ptr::null_mut()
+                };
+                if !name_ptr.is_null() || !len_ptr.is_null() {
+                    f(prog, block_idx, buf_size.max(0), len_ptr, name_ptr);
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGetActiveUniformsiv => {
+                let f = resolve_host!(
+                    "glGetActiveUniformsiv",
+                    extern "C" fn(u32, i32, *const u32, u32, *mut i32)
+                );
+                let prog = cpu.reg(Reg::R0);
+                let count = cpu.reg(Reg::R1) as i32;
+                let indices_addr = cpu.reg(Reg::R2);
+                let pname = cpu.reg(Reg::R3);
+                let sp = GuestAddr::new(cpu.sp());
+                let params_addr = mem.read_u32(sp)?;
+                if count > 0 {
+                    let byte_len = (count as usize).saturating_mul(4);
+                    if Self::guest_range_accessible(mem, indices_addr, byte_len)
+                        && Self::guest_range_accessible(mem, params_addr, byte_len)
+                    {
+                        let idx_ptr = Self::guest_ptr_const(mem, indices_addr) as *const u32;
+                        let out_ptr = Self::guest_ptr(mem, params_addr) as *mut i32;
+                        if !idx_ptr.is_null() && !out_ptr.is_null() {
+                            f(prog, count, idx_ptr, pname, out_ptr);
+                        }
+                    }
                 }
                 Ok(true)
             }
@@ -2877,9 +4200,13 @@ impl GlesBridge {
             GlesFuncId::GlGetFloatv => {
                 let f = resolve_host!("glGetFloatv", extern "C" fn(u32, *mut f32));
                 let pname = cpu.reg(Reg::R0);
-                let ptr = Self::guest_ptr(mem, cpu.reg(Reg::R1)) as *mut f32;
-                if !ptr.is_null() {
-                    f(pname, ptr);
+                let guest_addr = cpu.reg(Reg::R1);
+                let need_bytes = gl_get_value_count(pname) * 4;
+                if Self::guest_range_accessible(mem, guest_addr, need_bytes) {
+                    let ptr = Self::guest_ptr(mem, guest_addr) as *mut f32;
+                    if !ptr.is_null() {
+                        f(pname, ptr);
+                    }
                 }
                 Ok(true)
             }
@@ -3029,13 +4356,13 @@ impl GlesBridge {
                 let ty = cpu.reg(Reg::R1);
                 let stride = cpu.reg(Reg::R2) as i32;
                 let pointer_val = cpu.reg(Reg::R3);
-                let bound_vbo = self.current_bound_buffer(cpu, 0x8892);
+                let bound_vbo = self.sync_driver_buffer_binding(cpu, 0x8892);
                 let host_pointer = if bound_vbo != 0 {
                     pointer_val as usize as *const c_void
                 } else {
                     Self::guest_ptr_const(mem, pointer_val)
                 };
-                if self.total_draw_calls < 12 && bound_vbo == 0 && pointer_val != 0 {
+                if self.glcheck_enabled && self.total_draw_calls < 12 && bound_vbo == 0 && pointer_val != 0 {
                     let step = if stride > 0 { stride as u32 } else { (size.max(1) as u32) * 4 };
                     let mut verts = Vec::new();
                     for vi in 0..4u32 {
@@ -3095,7 +4422,7 @@ impl GlesBridge {
                 let ty = cpu.reg(Reg::R1);
                 let stride = cpu.reg(Reg::R2) as i32;
                 let pointer_val = cpu.reg(Reg::R3);
-                let bound_vbo = self.current_bound_buffer(cpu, 0x8892);
+                let bound_vbo = self.sync_driver_buffer_binding(cpu, 0x8892);
                 let host_pointer = if bound_vbo != 0 {
                     pointer_val as usize as *const c_void
                 } else {
@@ -3110,7 +4437,7 @@ impl GlesBridge {
                 let ty = cpu.reg(Reg::R1);
                 let stride = cpu.reg(Reg::R2) as i32;
                 let pointer_val = cpu.reg(Reg::R3);
-                let bound_vbo = self.current_bound_buffer(cpu, 0x8892);
+                let bound_vbo = self.sync_driver_buffer_binding(cpu, 0x8892);
                 let host_pointer = if bound_vbo != 0 {
                     pointer_val as usize as *const c_void
                 } else {
@@ -3124,7 +4451,7 @@ impl GlesBridge {
                 let ty = cpu.reg(Reg::R0);
                 let stride = cpu.reg(Reg::R1) as i32;
                 let pointer_val = cpu.reg(Reg::R2);
-                let bound_vbo = self.current_bound_buffer(cpu, 0x8892);
+                let bound_vbo = self.sync_driver_buffer_binding(cpu, 0x8892);
                 let host_pointer = if bound_vbo != 0 {
                     pointer_val as usize as *const c_void
                 } else {
@@ -3196,10 +4523,11 @@ impl GlesBridge {
                 let format = mem.read_u32(sp)?;
                 let ty = mem.read_u32(sp.add(4))?;
                 let pixels_addr = mem.read_u32(sp.add(8))?;
-                let ptr = Self::guest_ptr(mem, pixels_addr);
-                if !ptr.is_null() {
+                let ptr = self.resolve_pixel_ptr_const(cpu, mem, 0x88EB, pixels_addr) as *mut c_void;
+                if self.current_bound_buffer(cpu, 0x88EB) != 0 || !ptr.is_null() {
                     f(x, y, width, height, format, ty, ptr);
                 }
+                self.record_glcheck("glReadPixels");
                 Ok(true)
             }
             GlesFuncId::GlBindAttribLocation => {
@@ -3223,23 +4551,532 @@ impl GlesBridge {
                 let border = mem.read_u32(sp.add(4))? as i32;
                 let image_size = mem.read_u32(sp.add(8))? as i32;
                 let data_addr = mem.read_u32(sp.add(12))?;
-                let ptr = Self::guest_ptr_const(mem, data_addr);
-                static CTEX_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let nc = CTEX_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let needs_fallback = !self.host_supports_compressed_format(internalformat);
+                const MAX_COMPRESSED_TEX_BYTES: usize = 64 * 1024 * 1024;
+                if needs_fallback
+                    && self.current_bound_buffer(cpu, 0x88EC) == 0
+                    && width > 0
+                    && height > 0
+                    && image_size > 0
+                    && (image_size as usize) <= MAX_COMPRESSED_TEX_BYTES
+                    && data_addr != 0
+                    && Self::guest_range_accessible(mem, data_addr, image_size as usize)
+                {
+                    let mut raw = vec![0u8; image_size as usize];
+                    if mem.read_bytes(GuestAddr::new(data_addr), &mut raw).is_ok() {
+                        if let Some(decoded) = crate::tex_decode::decode_compressed_texture(
+                            internalformat,
+                            &raw,
+                            width as usize,
+                            height as usize,
+                        ) {
+                            let tex_fn = resolve_host!(
+                                GlesFuncId::GlTexImage2D as usize,
+                                "glTexImage2D",
+                                extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)
+                            );
+                            let upload_ifmt = if crate::tex_decode::is_srgb_compressed_format(internalformat)
+                                && self.host.resolve("glTexStorage2D").is_some()
+                            {
+                                0x8C43i32 // GL_SRGB8_ALPHA8
+                            } else {
+                                GL_RGBA as i32
+                            };
+                            tex_fn(
+                                target,
+                                level,
+                                upload_ifmt,
+                                decoded.width as i32,
+                                decoded.height as i32,
+                                0,
+                                GL_RGBA,
+                                GL_UNSIGNED_BYTE,
+                                decoded.rgba.as_ptr() as *const c_void,
+                            );
+                            self.record_glcheck("glCompressedTexImage2D(fallback)");
+                            return Ok(true);
+                        }
+                    }
+                }
+                let ptr = self.resolve_pixel_ptr_const(cpu, mem, 0x88EC, data_addr);
                 f(target, level, internalformat, width, height, border, image_size, ptr);
-                if nc < 20 {
-                    let err_after = self
-                        .host
-                        .resolve("glGetError")
-                        .map(|fp| unsafe { std::mem::transmute::<RawFnPtr, extern "C" fn() -> u32>(fp)() })
-                        .unwrap_or(0xFFFF);
-                    log_gles_warn(&format!(
-                        "glCompressedTexImage2D(tex={}, ifmt=0x{:x}, {}x{}, sz={}, ptr=0x{:08x}) -> err=0x{:04x}",
-                        self.current_texture_2d, internalformat, width, height, image_size, data_addr, err_after
-                    ));
+                self.record_glcheck("glCompressedTexImage2D");
+                Ok(true)
+            }
+            GlesFuncId::GlTexSubImage2D => {
+                let f = resolve_host!(
+                    "glTexSubImage2D",
+                    extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)
+                );
+                let sp = GuestAddr::new(cpu.sp());
+                let width = mem.read_u32(sp)? as i32;
+                let height = mem.read_u32(sp.add(4))? as i32;
+                let format = mem.read_u32(sp.add(8))?;
+                let ty = mem.read_u32(sp.add(12))?;
+                let pixels_addr = mem.read_u32(sp.add(16))?;
+                let ptr = self.resolve_pixel_ptr_const(cpu, mem, 0x88EC, pixels_addr);
+                f(cpu.reg(Reg::R0), cpu.reg(Reg::R1) as i32, cpu.reg(Reg::R2) as i32, cpu.reg(Reg::R3) as i32, width, height, format, ty, ptr);
+                self.record_glcheck("glTexSubImage2D");
+                Ok(true)
+            }
+            GlesFuncId::GlCompressedTexSubImage2D => {
+                let f = resolve_host!(
+                    "glCompressedTexSubImage2D",
+                    extern "C" fn(u32, i32, i32, i32, i32, i32, u32, i32, *const c_void)
+                );
+                let target = cpu.reg(Reg::R0);
+                let level = cpu.reg(Reg::R1) as i32;
+                let xoffset = cpu.reg(Reg::R2) as i32;
+                let yoffset = cpu.reg(Reg::R3) as i32;
+                let sp = GuestAddr::new(cpu.sp());
+                let width = mem.read_u32(sp)? as i32;
+                let height = mem.read_u32(sp.add(4))? as i32;
+                let format = mem.read_u32(sp.add(8))?;
+                let image_size = mem.read_u32(sp.add(12))? as i32;
+                let data_addr = mem.read_u32(sp.add(16))?;
+                let needs_fallback = !self.host_supports_compressed_format(format);
+                if needs_fallback
+                    && self.current_bound_buffer(cpu, 0x88EC) == 0
+                    && width > 0
+                    && height > 0
+                    && image_size > 0
+                    && (image_size as usize) <= 64 * 1024 * 1024
+                    && data_addr != 0
+                    && Self::guest_range_accessible(mem, data_addr, image_size as usize)
+                {
+                    let mut raw = vec![0u8; image_size as usize];
+                    if mem.read_bytes(GuestAddr::new(data_addr), &mut raw).is_ok()
+                        && let Some(decoded) = crate::tex_decode::decode_compressed_texture(format, &raw, width as usize, height as usize)
+                    {
+                        let sub_fn = resolve_host!(
+                            GlesFuncId::GlTexSubImage2D as usize,
+                            "glTexSubImage2D",
+                            extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)
+                        );
+                        sub_fn(target, level, xoffset, yoffset, decoded.width as i32, decoded.height as i32, GL_RGBA, GL_UNSIGNED_BYTE, decoded.rgba.as_ptr() as *const c_void);
+                        return Ok(true);
+                    }
+                }
+                let ptr = self.resolve_pixel_ptr_const(cpu, mem, 0x88EC, data_addr);
+                f(target, level, xoffset, yoffset, width, height, format, image_size, ptr);
+                Ok(true)
+            }
+            GlesFuncId::GlCopyTexImage2D => {
+                let f = resolve_host!("glCopyTexImage2D", extern "C" fn(u32, i32, u32, i32, i32, i32, i32, i32));
+                let sp = GuestAddr::new(cpu.sp());
+                f(
+                    cpu.reg(Reg::R0),
+                    cpu.reg(Reg::R1) as i32,
+                    cpu.reg(Reg::R2),
+                    cpu.reg(Reg::R3) as i32,
+                    mem.read_u32(sp)? as i32,
+                    mem.read_u32(sp.add(4))? as i32,
+                    mem.read_u32(sp.add(8))? as i32,
+                    mem.read_u32(sp.add(12))? as i32,
+                );
+                Ok(true)
+            }
+            GlesFuncId::GlTexStorage2D => {
+                let raw_fmt = cpu.reg(Reg::R2);
+                let storage_fmt = self.storage_format_for_upload(raw_fmt);
+                if let Some(fp) = self.host.resolve("glTexStorage2D").or_else(|| self.host.resolve("glTexStorage2DEXT")) {
+                    let f: extern "C" fn(u32, i32, u32, i32, i32) = unsafe { std::mem::transmute(fp) };
+                    let height = mem.read_u32(GuestAddr::new(cpu.sp()))? as i32;
+                    f(cpu.reg(Reg::R0), cpu.reg(Reg::R1) as i32, storage_fmt, cpu.reg(Reg::R3) as i32, height);
                 }
                 Ok(true)
             }
+            GlesFuncId::GlTexImage3D => {
+                if let Some(fp) = self.host.resolve("glTexImage3D").or_else(|| self.host.resolve("glTexImage3DOES")) {
+                    let f: extern "C" fn(u32, i32, i32, i32, i32, i32, i32, u32, u32, *const c_void) =
+                        unsafe { std::mem::transmute(fp) };
+                    let sp = GuestAddr::new(cpu.sp());
+                    let height = mem.read_u32(sp)? as i32;
+                    let depth = mem.read_u32(sp.add(4))? as i32;
+                    let border = mem.read_u32(sp.add(8))? as i32;
+                    let format = mem.read_u32(sp.add(12))?;
+                    let ty = mem.read_u32(sp.add(16))?;
+                    let pixels_addr = mem.read_u32(sp.add(20))?;
+                    let ptr = self.resolve_pixel_ptr_const(cpu, mem, 0x88EC, pixels_addr);
+                    f(cpu.reg(Reg::R0), cpu.reg(Reg::R1) as i32, cpu.reg(Reg::R2) as i32, cpu.reg(Reg::R3) as i32, height, depth, border, format, ty, ptr);
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlCompressedTexImage3D => {
+                if let Some(fp) = self.host.resolve("glCompressedTexImage3D").or_else(|| self.host.resolve("glCompressedTexImage3DOES")) {
+                    let f: extern "C" fn(u32, i32, u32, i32, i32, i32, i32, i32, *const c_void) =
+                        unsafe { std::mem::transmute(fp) };
+                    let sp = GuestAddr::new(cpu.sp());
+                    let height = mem.read_u32(sp)? as i32;
+                    let depth = mem.read_u32(sp.add(4))? as i32;
+                    let border = mem.read_u32(sp.add(8))? as i32;
+                    let image_size = mem.read_u32(sp.add(12))? as i32;
+                    let data_addr = mem.read_u32(sp.add(16))?;
+                    let ptr = self.resolve_pixel_ptr_const(cpu, mem, 0x88EC, data_addr);
+                    f(cpu.reg(Reg::R0), cpu.reg(Reg::R1) as i32, cpu.reg(Reg::R2), cpu.reg(Reg::R3) as i32, height, depth, border, image_size, ptr);
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGetProgramBinary => {
+                let len_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                if let Some(fp) = self.host.resolve("glGetProgramBinary").or_else(|| self.host.resolve("glGetProgramBinaryOES")) {
+                    let f: extern "C" fn(u32, i32, *mut i32, *mut u32, *mut c_void) = unsafe { std::mem::transmute(fp) };
+                    let sp = GuestAddr::new(cpu.sp());
+                    let fmt_ptr = GuestAddr::new(cpu.reg(Reg::R3));
+                    let bin_addr = mem.read_u32(sp)?;
+                    let buf_size = cpu.reg(Reg::R1) as i32;
+                    let mut out_len: i32 = 0;
+                    let mut out_fmt: u32 = 0;
+                    let bin_ptr = Self::guest_ptr(mem, bin_addr);
+                    if !bin_ptr.is_null() && buf_size > 0 && Self::guest_range_accessible(mem, bin_addr, buf_size as usize) {
+                        f(cpu.reg(Reg::R0), buf_size, &mut out_len, &mut out_fmt, bin_ptr);
+                    }
+                    if len_ptr.as_u32() != 0 {
+                        mem.write_u32(len_ptr, out_len.max(0) as u32)?;
+                    }
+                    if fmt_ptr.as_u32() != 0 {
+                        mem.write_u32(fmt_ptr, out_fmt)?;
+                    }
+                } else if len_ptr.as_u32() != 0 {
+                    mem.write_u32(len_ptr, 0)?;
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlProgramBinary => {
+                if let Some(fp) = self.host.resolve("glProgramBinary").or_else(|| self.host.resolve("glProgramBinaryOES")) {
+                    let f: extern "C" fn(u32, u32, *const c_void, i32) = unsafe { std::mem::transmute(fp) };
+                    let len = cpu.reg(Reg::R3) as i32;
+                    let ptr = Self::guest_ptr_const(mem, cpu.reg(Reg::R2));
+                    if !ptr.is_null() && len > 0 {
+                        f(cpu.reg(Reg::R0), cpu.reg(Reg::R1), ptr, len);
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlDrawElementsBaseVertexOES => {
+                if let Some(fp) = self.host.resolve("glDrawElementsBaseVertexOES").or_else(|| self.host.resolve("glDrawElementsBaseVertex")) {
+                    let f: extern "C" fn(u32, i32, u32, *const c_void, i32) = unsafe { std::mem::transmute(fp) };
+                    let base_vertex = mem.read_u32(GuestAddr::new(cpu.sp()))? as i32;
+                    let idx_val = cpu.reg(Reg::R3);
+                    let ptr = if self.current_bound_buffer(cpu, 0x8893) != 0 {
+                        idx_val as usize as *const c_void
+                    } else {
+                        Self::guest_ptr_const(mem, idx_val)
+                    };
+                    f(cpu.reg(Reg::R0), cpu.reg(Reg::R1) as i32, cpu.reg(Reg::R2), ptr, base_vertex);
+                    self.total_draw_calls += 1;
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlDrawElementsInstancedBaseVertexOES => {
+                if let Some(fp) = self.host.resolve("glDrawElementsInstancedBaseVertexOES").or_else(|| self.host.resolve("glDrawElementsInstancedBaseVertex")) {
+                    let f: extern "C" fn(u32, i32, u32, *const c_void, i32, i32) = unsafe { std::mem::transmute(fp) };
+                    let sp = GuestAddr::new(cpu.sp());
+                    let instance_count = mem.read_u32(sp)? as i32;
+                    let base_vertex = mem.read_u32(sp.add(4))? as i32;
+                    let idx_val = cpu.reg(Reg::R3);
+                    let ptr = if self.current_bound_buffer(cpu, 0x8893) != 0 {
+                        idx_val as usize as *const c_void
+                    } else {
+                        Self::guest_ptr_const(mem, idx_val)
+                    };
+                    f(cpu.reg(Reg::R0), cpu.reg(Reg::R1) as i32, cpu.reg(Reg::R2), ptr, instance_count, base_vertex);
+                    self.total_draw_calls += 1;
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlCreateShaderProgramv => {
+                if let Some(fp) = self.host.resolve("glCreateShaderProgramv").or_else(|| self.host.resolve("glCreateShaderProgramvEXT")) {
+                    let f: extern "C" fn(u32, i32, *const *const c_char) -> u32 = unsafe { std::mem::transmute(fp) };
+                    let count = (cpu.reg(Reg::R1) as i32).max(0) as usize;
+                    let arr_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                    let mut cstrs = Vec::with_capacity(count);
+                    if arr_ptr.as_u32() != 0 {
+                        for i in 0..count.min(256) {
+                            let s_addr = GuestAddr::new(mem.read_u32(arr_ptr.add((i as u32) * 4))?);
+                            if s_addr.as_u32() != 0 {
+                                let s = self.read_guest_cstring(mem, s_addr)?;
+                                if let Ok(c) = CString::new(s) {
+                                    cstrs.push(c);
+                                }
+                            }
+                        }
+                    }
+                    let ptrs: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
+                    cpu.set_reg(Reg::R0, f(cpu.reg(Reg::R0), ptrs.len() as i32, ptrs.as_ptr()));
+                } else {
+                    cpu.set_reg(Reg::R0, 0);
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlBlitFramebuffer => {
+                if let Some(fp) = self.host.resolve("glBlitFramebuffer").or_else(|| self.host.resolve("glBlitFramebufferNV")) {
+                    let f: extern "C" fn(i32, i32, i32, i32, i32, i32, i32, i32, u32, u32) = unsafe { std::mem::transmute(fp) };
+                    let sp = GuestAddr::new(cpu.sp());
+                    f(
+                        cpu.reg(Reg::R0) as i32,
+                        cpu.reg(Reg::R1) as i32,
+                        cpu.reg(Reg::R2) as i32,
+                        cpu.reg(Reg::R3) as i32,
+                        mem.read_u32(sp)? as i32,
+                        mem.read_u32(sp.add(4))? as i32,
+                        mem.read_u32(sp.add(8))? as i32,
+                        mem.read_u32(sp.add(12))? as i32,
+                        mem.read_u32(sp.add(16))?,
+                        mem.read_u32(sp.add(20))?,
+                    );
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlDrawBuffers => {
+                if let Some(fp) = self.host.resolve("glDrawBuffers").or_else(|| self.host.resolve("glDrawBuffersEXT")) {
+                    let f: extern "C" fn(i32, *const u32) = unsafe { std::mem::transmute(fp) };
+                    let n = (cpu.reg(Reg::R0) as i32).max(0) as usize;
+                    let ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                    let mut bufs = Vec::with_capacity(n.min(16));
+                    if ptr.as_u32() != 0 {
+                        for i in 0..n.min(16) {
+                            bufs.push(mem.read_u32(ptr.add((i as u32) * 4))?);
+                        }
+                        f(bufs.len() as i32, bufs.as_ptr());
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlFenceSync => {
+                if let Some(fp) = self.host.resolve("glFenceSync").or_else(|| self.host.resolve("glFenceSyncAPPLE")) {
+                    let f: extern "C" fn(u32, u32) -> u64 = unsafe { std::mem::transmute(fp) };
+                    let sync_ptr = f(cpu.reg(Reg::R0), cpu.reg(Reg::R1));
+                    let guest_id = if sync_ptr == 0 {
+                        0
+                    } else {
+                        let id = self.next_egl_handle;
+                        self.next_egl_handle = self.next_egl_handle.wrapping_add(1).max(0x1001);
+                        self.host_egl_handles.insert(id, sync_ptr);
+                        id
+                    };
+                    cpu.set_reg(Reg::R0, guest_id);
+                } else {
+                    cpu.set_reg(Reg::R0, 0);
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlDeleteSync => {
+                let guest_id = cpu.reg(Reg::R0);
+                if let Some(host_ptr) = self.host_egl_handles.remove(&guest_id)
+                    && let Some(fp) = self.host.resolve("glDeleteSync").or_else(|| self.host.resolve("glDeleteSyncAPPLE"))
+                {
+                    let f: extern "C" fn(u64) = unsafe { std::mem::transmute(fp) };
+                    f(host_ptr);
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGetVertexAttribPointerv => {
+                let out_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                if out_ptr.as_u32() != 0 {
+                    if let Some(fp) = self.host.resolve("glGetVertexAttribPointerv") {
+                        let f: extern "C" fn(u32, u32, *mut *mut c_void) = unsafe { std::mem::transmute(fp) };
+                        let mut p: *mut c_void = std::ptr::null_mut();
+                        f(cpu.reg(Reg::R0), cpu.reg(Reg::R1), &mut p);
+                        // Truncating a real host pointer would lie to the guest; report offset only when small.
+                        let v = if (p as usize) <= u32::MAX as usize { p as u32 } else { 0 };
+                        mem.write_u32(out_ptr, v)?;
+                    } else {
+                        mem.write_u32(out_ptr, 0)?;
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlIsVertexArray => {
+                if let Some(fp) = self.host.resolve("glIsVertexArray").or_else(|| self.host.resolve("glIsVertexArrayOES")) {
+                    let f: extern "C" fn(u32) -> u8 = unsafe { std::mem::transmute(fp) };
+                    cpu.set_reg(Reg::R0, f(cpu.reg(Reg::R0)) as u32);
+                } else {
+                    cpu.set_reg(Reg::R0, u32::from(self.vaos.contains(&cpu.reg(Reg::R0))));
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlTransformFeedbackVaryings => {
+                if let Some(fp) = self.host.resolve("glTransformFeedbackVaryings") {
+                    let f: extern "C" fn(u32, i32, *const *const c_char, u32) = unsafe { std::mem::transmute(fp) };
+                    let count = (cpu.reg(Reg::R1) as i32).max(0) as usize;
+                    let arr_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                    let mut cstrs = Vec::with_capacity(count.min(256));
+                    if arr_ptr.as_u32() != 0 {
+                        for i in 0..count.min(256) {
+                            let s_addr = GuestAddr::new(mem.read_u32(arr_ptr.add((i as u32) * 4))?);
+                            if s_addr.as_u32() != 0 {
+                                let s = self.read_guest_cstring(mem, s_addr)?;
+                                if let Ok(c) = CString::new(s) {
+                                    cstrs.push(c);
+                                }
+                            }
+                        }
+                        let ptrs: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
+                        f(cpu.reg(Reg::R0), ptrs.len() as i32, ptrs.as_ptr(), cpu.reg(Reg::R3));
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGetUniformIndices => {
+                if let Some(fp) = self.host.resolve("glGetUniformIndices") {
+                    let f: extern "C" fn(u32, i32, *const *const c_char, *mut u32) = unsafe { std::mem::transmute(fp) };
+                    let count = (cpu.reg(Reg::R1) as i32).max(0) as usize;
+                    let arr_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                    let out_ptr = GuestAddr::new(cpu.reg(Reg::R3));
+                    if arr_ptr.as_u32() != 0 && out_ptr.as_u32() != 0 && count <= 1024 {
+                        let mut cstrs = Vec::with_capacity(count);
+                        for i in 0..count {
+                            let s_addr = GuestAddr::new(mem.read_u32(arr_ptr.add((i as u32) * 4))?);
+                            let s = if s_addr.as_u32() != 0 { self.read_guest_cstring(mem, s_addr)? } else { String::new() };
+                            cstrs.push(CString::new(s).unwrap_or_else(|_| CString::new("").unwrap()));
+                        }
+                        let ptrs: Vec<*const c_char> = cstrs.iter().map(|c| c.as_ptr()).collect();
+                        let mut indices = vec![0xFFFF_FFFFu32; count];
+                        f(cpu.reg(Reg::R0), count as i32, ptrs.as_ptr(), indices.as_mut_ptr());
+                        for (i, idx) in indices.into_iter().enumerate() {
+                            mem.write_u32(out_ptr.add((i as u32) * 4), idx)?;
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlMultiDrawElementsEXT => {
+                if let Some(fp) = self.host.resolve("glMultiDrawElementsEXT") {
+                    let f: extern "C" fn(u32, *const i32, u32, *const *const c_void, i32) = unsafe { std::mem::transmute(fp) };
+                    let mode = cpu.reg(Reg::R0);
+                    let count_ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                    let ty = cpu.reg(Reg::R2);
+                    let indices_ptr = GuestAddr::new(cpu.reg(Reg::R3));
+                    let primcount = (mem.read_u32(GuestAddr::new(cpu.sp()))? as i32).max(0) as usize;
+                    if count_ptr.as_u32() != 0 && indices_ptr.as_u32() != 0 && primcount <= 4096 {
+                        let ebo_bound = self.current_bound_buffer(cpu, 0x8893) != 0;
+                        let mut counts = Vec::with_capacity(primcount);
+                        let mut host_ptrs = Vec::with_capacity(primcount);
+                        for i in 0..primcount {
+                            counts.push(mem.read_u32(count_ptr.add((i as u32) * 4))? as i32);
+                            let g_idx = mem.read_u32(indices_ptr.add((i as u32) * 4))?;
+                            host_ptrs.push(if ebo_bound {
+                                g_idx as usize as *const c_void
+                            } else {
+                                Self::guest_ptr_const(mem, g_idx)
+                            });
+                        }
+                        f(mode, counts.as_ptr(), ty, host_ptrs.as_ptr(), primcount as i32);
+                        self.total_draw_calls += primcount as u64;
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGenQueriesEXT => {
+                let n = cpu.reg(Reg::R0);
+                let ptr = GuestAddr::new(cpu.reg(Reg::R1));
+                if let Some(fp) = self.host.resolve("glGenQueriesEXT").or_else(|| self.host.resolve("glGenQueries")) {
+                    let f: extern "C" fn(i32, *mut u32) = unsafe { std::mem::transmute(fp) };
+                    Self::host_gen_ids(mem, n, ptr, f)?;
+                } else if ptr.as_u32() != 0 {
+                    for i in 0..n {
+                        let id = self.next_query_id;
+                        self.next_query_id = self.next_query_id.wrapping_add(1).max(1);
+                        mem.write_u32(ptr.add(i * 4), id)?;
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlDeleteQueriesEXT => {
+                if let Some(fp) = self.host.resolve("glDeleteQueriesEXT").or_else(|| self.host.resolve("glDeleteQueries")) {
+                    let f: extern "C" fn(i32, *const u32) = unsafe { std::mem::transmute(fp) };
+                    Self::host_delete_ids(mem, cpu.reg(Reg::R0), GuestAddr::new(cpu.reg(Reg::R1)), f)?;
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlBeginQueryEXT => {
+                if let Some(fp) = self.host.resolve("glBeginQueryEXT").or_else(|| self.host.resolve("glBeginQuery")) {
+                    let f: extern "C" fn(u32, u32) = unsafe { std::mem::transmute(fp) };
+                    f(cpu.reg(Reg::R0), cpu.reg(Reg::R1));
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlEndQueryEXT => {
+                if let Some(fp) = self.host.resolve("glEndQueryEXT").or_else(|| self.host.resolve("glEndQuery")) {
+                    let f: extern "C" fn(u32) = unsafe { std::mem::transmute(fp) };
+                    f(cpu.reg(Reg::R0));
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlGetQueryObjectui64vEXT => {
+                let out_ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                if out_ptr.as_u32() != 0 {
+                    if let Some(fp) = self.host.resolve("glGetQueryObjectui64vEXT") {
+                        let f: extern "C" fn(u32, u32, *mut u64) = unsafe { std::mem::transmute(fp) };
+                        let mut val = 0u64;
+                        f(cpu.reg(Reg::R0), cpu.reg(Reg::R1), &mut val);
+                        mem.write_u32(out_ptr, val as u32)?;
+                        mem.write_u32(out_ptr.add(4), (val >> 32) as u32)?;
+                    } else {
+                        mem.write_u32(out_ptr, 0)?;
+                        mem.write_u32(out_ptr.add(4), 0)?;
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlDiscardFramebufferEXT => {
+                if let Some(fp) = self.host.resolve("glDiscardFramebufferEXT").or_else(|| self.host.resolve("glInvalidateFramebuffer")) {
+                    let f: extern "C" fn(u32, i32, *const u32) = unsafe { std::mem::transmute(fp) };
+                    let count = (cpu.reg(Reg::R1) as i32).max(0) as usize;
+                    let ptr = GuestAddr::new(cpu.reg(Reg::R2));
+                    if ptr.as_u32() != 0 && count <= 32 {
+                        let mut atts = Vec::with_capacity(count);
+                        for i in 0..count {
+                            atts.push(mem.read_u32(ptr.add((i as u32) * 4))?);
+                        }
+                        f(cpu.reg(Reg::R0), atts.len() as i32, atts.as_ptr());
+                    }
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlCopyImageSubDataOES => {
+                if let Some(fp) = self.host.resolve("glCopyImageSubDataOES").or_else(|| self.host.resolve("glCopyImageSubDataEXT")) {
+                    let f: extern "C" fn(u32, u32, i32, i32, i32, i32, u32, u32, i32, i32, i32, i32, i32, i32, i32) =
+                        unsafe { std::mem::transmute(fp) };
+                    let sp = GuestAddr::new(cpu.sp());
+                    f(
+                        cpu.reg(Reg::R0), cpu.reg(Reg::R1), cpu.reg(Reg::R2) as i32, cpu.reg(Reg::R3) as i32,
+                        mem.read_u32(sp)? as i32, mem.read_u32(sp.add(4))? as i32,
+                        mem.read_u32(sp.add(8))?, mem.read_u32(sp.add(12))?,
+                        mem.read_u32(sp.add(16))? as i32, mem.read_u32(sp.add(20))? as i32,
+                        mem.read_u32(sp.add(24))? as i32, mem.read_u32(sp.add(28))? as i32,
+                        mem.read_u32(sp.add(32))? as i32, mem.read_u32(sp.add(36))? as i32,
+                        mem.read_u32(sp.add(40))? as i32,
+                    );
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlPatchParameteriOES => {
+                if let Some(fp) = self.host.resolve("glPatchParameteriOES").or_else(|| self.host.resolve("glPatchParameteriEXT")) {
+                    let f: extern "C" fn(u32, i32) = unsafe { std::mem::transmute(fp) };
+                    f(cpu.reg(Reg::R0), cpu.reg(Reg::R1) as i32);
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlBlendBarrierKHR => {
+                if let Some(fp) = self.host.resolve("glBlendBarrierKHR").or_else(|| self.host.resolve("glBlendBarrier")) {
+                    let f: extern "C" fn() = unsafe { std::mem::transmute(fp) };
+                    f();
+                }
+                Ok(true)
+            }
+            GlesFuncId::GlDebugMessageCallbackKHR => {
+                // Strictly refuse to forward a guest callback pointer to the native GL driver.
+                self.guest_debug_callback = cpu.reg(Reg::R0);
+                self.guest_debug_user_param = cpu.reg(Reg::R1);
+                Ok(true)
+            }
+            GlesFuncId::GlDebugMessageControlKHR
+            | GlesFuncId::GlDebugMessageInsertKHR
+            | GlesFuncId::GlObjectLabelKHR
+            | GlesFuncId::GlPushDebugGroupKHR
+            | GlesFuncId::GlPopDebugGroupKHR => Ok(true),
             GlesFuncId::GlGenerateMipmap => {
                 let f = resolve_host!("glGenerateMipmap", extern "C" fn(u32));
                 f(cpu.reg(Reg::R0));

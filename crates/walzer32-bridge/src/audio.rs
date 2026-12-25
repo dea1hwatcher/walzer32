@@ -54,6 +54,11 @@ pub enum AudioFuncId {
     SlBqRegisterCallback = 12,
     SlVolumeSetVolumeLevel = 13,
     SlVolumeGetVolumeLevel = 14,
+    SlRateSetRate = 15,
+    SlRateGetRate = 16,
+    SlRateGetRateRange = 17,
+    SlSeekSetPosition = 18,
+    SlSeekSetLoop = 19,
     AAudioCreateStreamBuilder = 20,
     AAudioStreamBuilderSetSampleRate = 21,
     AAudioStreamBuilderSetChannelCount = 22,
@@ -65,6 +70,12 @@ pub enum AudioFuncId {
     AAudioStreamWrite = 28,
     AAudioStreamClose = 29,
     AAudioStreamBuilderDelete = 30,
+    SlPrefetchGetStatus = 31,
+    SlPrefetchGetFillLevel = 32,
+    SlMuteSoloSetChannelMute = 33,
+    SlMuteSoloGetChannelMute = 34,
+    SlMuteSoloSetChannelSolo = 35,
+    SlMuteSoloGetChannelSolo = 36,
 }
 
 impl AudioFuncId {
@@ -84,6 +95,11 @@ impl AudioFuncId {
             12 => Some(Self::SlBqRegisterCallback),
             13 => Some(Self::SlVolumeSetVolumeLevel),
             14 => Some(Self::SlVolumeGetVolumeLevel),
+            15 => Some(Self::SlRateSetRate),
+            16 => Some(Self::SlRateGetRate),
+            17 => Some(Self::SlRateGetRateRange),
+            18 => Some(Self::SlSeekSetPosition),
+            19 => Some(Self::SlSeekSetLoop),
             20 => Some(Self::AAudioCreateStreamBuilder),
             21 => Some(Self::AAudioStreamBuilderSetSampleRate),
             22 => Some(Self::AAudioStreamBuilderSetChannelCount),
@@ -95,6 +111,12 @@ impl AudioFuncId {
             28 => Some(Self::AAudioStreamWrite),
             29 => Some(Self::AAudioStreamClose),
             30 => Some(Self::AAudioStreamBuilderDelete),
+            31 => Some(Self::SlPrefetchGetStatus),
+            32 => Some(Self::SlPrefetchGetFillLevel),
+            33 => Some(Self::SlMuteSoloSetChannelMute),
+            34 => Some(Self::SlMuteSoloGetChannelMute),
+            35 => Some(Self::SlMuteSoloSetChannelSolo),
+            36 => Some(Self::SlMuteSoloGetChannelSolo),
             _ => None,
         }
     }
@@ -199,6 +221,17 @@ pub struct AudioBridge {
     pub format: AudioFormat,
     pub aaudio_format: i32,
     pub volume_millibels: i32,
+    pub playback_rate_permille: i16,
+    pub seek_position_ms: u32,
+    pub loop_enabled: bool,
+    pub loop_start_ms: u32,
+    pub loop_end_ms: u32,
+    pub prefetch_status: u32,
+    pub prefetch_fill_level: u32,
+    pub channel_mute: [bool; 8],
+    pub channel_solo: [bool; 8],
+    pub media_uri: Option<String>,
+    pub media_fd: Option<(i32, i64, i64)>,
     pub ring_buffer: Arc<AudioRingBuffer<i16>>,
     pub resampler: AudioResampler,
     pub target_latency_ms: f32,
@@ -225,6 +258,17 @@ impl AudioBridge {
             format: AudioFormat::default(),
             aaudio_format: AAUDIO_FORMAT_PCM_I16,
             volume_millibels: 0,
+            playback_rate_permille: 1000,
+            seek_position_ms: 0,
+            loop_enabled: false,
+            loop_start_ms: 0,
+            loop_end_ms: 0,
+            prefetch_status: 2, // SL_PREFETCHSTATUS_SUFFICIENTDATA
+            prefetch_fill_level: 1000,
+            channel_mute: [false; 8],
+            channel_solo: [false; 8],
+            media_uri: None,
+            media_fd: None,
             ring_buffer: Arc::new(AudioRingBuffer::new(65536)),
             resampler: AudioResampler::new(44100, 48000),
             target_latency_ms: 10.0,
@@ -664,6 +708,10 @@ impl AudioBridge {
         self.symbol_table.insert("SL_IID_BUFFERQUEUE".to_string(), self.stub_base.add(0x630));
         self.symbol_table.insert("SL_IID_VOLUME".to_string(), self.stub_base.add(0x640));
         self.symbol_table.insert("SL_IID_OUTPUTMIX".to_string(), self.stub_base.add(0x650));
+        self.symbol_table.insert("SL_IID_PLAYBACKRATE".to_string(), self.stub_base.add(0x660));
+        self.symbol_table.insert("SL_IID_SEEK".to_string(), self.stub_base.add(0x670));
+        self.symbol_table.insert("SL_IID_PREFETCHSTATUS".to_string(), self.stub_base.add(0x680));
+        self.symbol_table.insert("SL_IID_MUTESOLO".to_string(), self.stub_base.add(0x690));
     }
 
     /// Installs OpenSL ES and AAudio stubs and vtables into guest memory
@@ -673,7 +721,7 @@ impl AudioBridge {
         }
 
         // 1. Install SVC stubs for each AudioFuncId
-        for id_val in 1..=30 {
+        for id_val in 1..=36 {
             if let Some(id) = AudioFuncId::from_u32(id_val) {
                 let addr = self.stub_base.add((id as u32) * 8);
                 let svc_code = 0xEF00_0000 | (AUDIO_SVC_MAGIC | (id as u32));
@@ -699,6 +747,14 @@ impl AudioBridge {
         let addr_volume_itf_vtbl = self.stub_base.add(0x400);
         let addr_output_mix_obj = self.stub_base.add(0x1400);
         let addr_output_mix_vtbl = self.stub_base.add(0x500);
+        let addr_rate_itf = self.stub_base.add(0x1500);
+        let addr_rate_itf_vtbl = self.stub_base.add(0x550);
+        let addr_seek_itf = self.stub_base.add(0x1550);
+        let addr_seek_itf_vtbl = self.stub_base.add(0x580);
+        let addr_prefetch_itf = self.stub_base.add(0x15A0);
+        let addr_prefetch_itf_vtbl = self.stub_base.add(0x5B0);
+        let addr_mutesolo_itf = self.stub_base.add(0x1600);
+        let addr_mutesolo_itf_vtbl = self.stub_base.add(0x5E0);
 
         // Objects -> Vtbl pointers
         mem.write_u32(addr_engine_obj, addr_engine_obj_vtbl.as_u32())?;
@@ -708,6 +764,10 @@ impl AudioBridge {
         mem.write_u32(addr_bq_itf, addr_bq_itf_vtbl.as_u32())?;
         mem.write_u32(addr_volume_itf, addr_volume_itf_vtbl.as_u32())?;
         mem.write_u32(addr_output_mix_obj, addr_output_mix_vtbl.as_u32())?;
+        mem.write_u32(addr_rate_itf, addr_rate_itf_vtbl.as_u32())?;
+        mem.write_u32(addr_seek_itf, addr_seek_itf_vtbl.as_u32())?;
+        mem.write_u32(addr_prefetch_itf, addr_prefetch_itf_vtbl.as_u32())?;
+        mem.write_u32(addr_mutesolo_itf, addr_mutesolo_itf_vtbl.as_u32())?;
 
         let stub_realize = self.stub_base.add((AudioFuncId::SlObjectRealize as u32) * 8).as_u32();
         let stub_get_interface = self.stub_base.add((AudioFuncId::SlObjectGetInterface as u32) * 8).as_u32();
@@ -756,6 +816,25 @@ impl AudioBridge {
         mem.write_u32(addr_output_mix_vtbl.add(0x0C), stub_get_interface)?;
         mem.write_u32(addr_output_mix_vtbl.add(0x18), stub_destroy)?;
 
+        // PlaybackRate Itf Vtbl (SLPlaybackRateItf)
+        mem.write_u32(addr_rate_itf_vtbl, self.stub_base.add((AudioFuncId::SlRateSetRate as u32) * 8).as_u32())?;
+        mem.write_u32(addr_rate_itf_vtbl.add(0x04), self.stub_base.add((AudioFuncId::SlRateGetRate as u32) * 8).as_u32())?;
+        mem.write_u32(addr_rate_itf_vtbl.add(0x10), self.stub_base.add((AudioFuncId::SlRateGetRateRange as u32) * 8).as_u32())?;
+
+        // Seek Itf Vtbl (SLSeekItf)
+        mem.write_u32(addr_seek_itf_vtbl, self.stub_base.add((AudioFuncId::SlSeekSetPosition as u32) * 8).as_u32())?;
+        mem.write_u32(addr_seek_itf_vtbl.add(0x04), self.stub_base.add((AudioFuncId::SlSeekSetLoop as u32) * 8).as_u32())?;
+
+        // PrefetchStatus Itf Vtbl (SLPrefetchStatusItf)
+        mem.write_u32(addr_prefetch_itf_vtbl, self.stub_base.add((AudioFuncId::SlPrefetchGetStatus as u32) * 8).as_u32())?;
+        mem.write_u32(addr_prefetch_itf_vtbl.add(0x04), self.stub_base.add((AudioFuncId::SlPrefetchGetFillLevel as u32) * 8).as_u32())?;
+
+        // MuteSolo Itf Vtbl (SLMuteSoloItf)
+        mem.write_u32(addr_mutesolo_itf_vtbl, self.stub_base.add((AudioFuncId::SlMuteSoloSetChannelMute as u32) * 8).as_u32())?;
+        mem.write_u32(addr_mutesolo_itf_vtbl.add(0x04), self.stub_base.add((AudioFuncId::SlMuteSoloGetChannelMute as u32) * 8).as_u32())?;
+        mem.write_u32(addr_mutesolo_itf_vtbl.add(0x08), self.stub_base.add((AudioFuncId::SlMuteSoloSetChannelSolo as u32) * 8).as_u32())?;
+        mem.write_u32(addr_mutesolo_itf_vtbl.add(0x0C), self.stub_base.add((AudioFuncId::SlMuteSoloGetChannelSolo as u32) * 8).as_u32())?;
+
         Ok(())
     }
 
@@ -796,6 +875,14 @@ impl AudioBridge {
                         self.stub_base.add(0x1200)
                     } else if iid == self.stub_base.add(0x640).as_u32() {
                         self.stub_base.add(0x1300)
+                    } else if iid == self.stub_base.add(0x660).as_u32() {
+                        self.stub_base.add(0x1500)
+                    } else if iid == self.stub_base.add(0x670).as_u32() {
+                        self.stub_base.add(0x1550)
+                    } else if iid == self.stub_base.add(0x680).as_u32() {
+                        self.stub_base.add(0x15A0)
+                    } else if iid == self.stub_base.add(0x690).as_u32() {
+                        self.stub_base.add(0x1600)
                     } else {
                         let obj = cpu.reg(Reg::R0);
                         if obj == self.stub_base.add(0x1000).as_u32() {
@@ -818,6 +905,44 @@ impl AudioBridge {
                 let p_audio_src = GuestAddr::new(cpu.reg(Reg::R2));
                 if p_audio_src.as_u32() != 0 {
                     // SLDataSource: { void* pLocator (+0), void* pFormat (+4) }
+                    if let Ok(p_loc_u32) = mem.read_u32(p_audio_src)
+                        && p_loc_u32 != 0
+                    {
+                        let p_loc = GuestAddr::new(p_loc_u32);
+                        if let Ok(loc_type) = mem.read_u32(p_loc) {
+                            match loc_type {
+                                0x0000_0001 => {
+                                    // SL_DATALOCATOR_URI: { SLuint32 locatorType, SLchar* URI }
+                                    if let Ok(uri_ptr) = mem.read_u32(p_loc.add(4))
+                                        && uri_ptr != 0
+                                    {
+                                        let mut bytes = Vec::new();
+                                        let mut cur = GuestAddr::new(uri_ptr);
+                                        for _ in 0..512 {
+                                            match mem.read_u8(cur) {
+                                                Ok(0) | Err(_) => break,
+                                                Ok(b) => bytes.push(b),
+                                            }
+                                            cur = cur.add(1);
+                                        }
+                                        self.media_uri = Some(String::from_utf8_lossy(&bytes).into_owned());
+                                        self.media_fd = None;
+                                    }
+                                }
+                                0x8000_07BC => {
+                                    // SL_DATALOCATOR_ANDROIDFD: { u32 type, i32 fd, i64 offset, i64 length }
+                                    let fd = mem.read_u32(p_loc.add(4)).unwrap_or(0) as i32;
+                                    let off_lo = mem.read_u32(p_loc.add(8)).unwrap_or(0) as u64;
+                                    let off_hi = mem.read_u32(p_loc.add(12)).unwrap_or(0) as u64;
+                                    let len_lo = mem.read_u32(p_loc.add(16)).unwrap_or(0) as u64;
+                                    let len_hi = mem.read_u32(p_loc.add(20)).unwrap_or(0) as u64;
+                                    self.media_fd = Some((fd, (off_lo | (off_hi << 32)) as i64, (len_lo | (len_hi << 32)) as i64));
+                                    self.media_uri = None;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if let Ok(p_fmt_u32) = mem.read_u32(p_audio_src.add(4)) {
                         let p_fmt = GuestAddr::new(p_fmt_u32);
                         if p_fmt.as_u32() != 0 {
@@ -871,6 +996,83 @@ impl AudioBridge {
                 let p_state = GuestAddr::new(cpu.reg(Reg::R1));
                 if p_state.as_u32() != 0 {
                     mem.write_u32(p_state, self.play_state)?;
+                }
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlRateSetRate) => {
+                let rate = (cpu.reg(Reg::R1) as i16).clamp(500, 2000);
+                self.playback_rate_permille = rate;
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlRateGetRate) => {
+                let p_rate = GuestAddr::new(cpu.reg(Reg::R1));
+                if p_rate.as_u32() != 0 {
+                    mem.write_u16(p_rate, self.playback_rate_permille as u16)?;
+                }
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlRateGetRateRange) => {
+                let p_min = GuestAddr::new(cpu.reg(Reg::R2));
+                let p_max = GuestAddr::new(cpu.reg(Reg::R3));
+                if p_min.as_u32() != 0 {
+                    mem.write_u16(p_min, 500u16)?;
+                }
+                if p_max.as_u32() != 0 {
+                    mem.write_u16(p_max, 2000u16)?;
+                }
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlSeekSetPosition) => {
+                self.seek_position_ms = cpu.reg(Reg::R1);
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlSeekSetLoop) => {
+                self.loop_enabled = cpu.reg(Reg::R1) != 0;
+                self.loop_start_ms = cpu.reg(Reg::R2);
+                self.loop_end_ms = cpu.reg(Reg::R3);
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlPrefetchGetStatus) => {
+                let p_status = GuestAddr::new(cpu.reg(Reg::R1));
+                if p_status.as_u32() != 0 {
+                    mem.write_u32(p_status, self.prefetch_status)?;
+                }
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlPrefetchGetFillLevel) => {
+                let p_level = GuestAddr::new(cpu.reg(Reg::R1));
+                if p_level.as_u32() != 0 {
+                    mem.write_u32(p_level, self.prefetch_fill_level)?;
+                }
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlMuteSoloSetChannelMute) => {
+                let ch = cpu.reg(Reg::R1) as usize;
+                if ch < 8 {
+                    self.channel_mute[ch] = cpu.reg(Reg::R2) != 0;
+                }
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlMuteSoloGetChannelMute) => {
+                let ch = cpu.reg(Reg::R1) as usize;
+                let p_mute = GuestAddr::new(cpu.reg(Reg::R2));
+                if p_mute.as_u32() != 0 {
+                    mem.write_u32(p_mute, u32::from(ch < 8 && self.channel_mute[ch]))?;
+                }
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlMuteSoloSetChannelSolo) => {
+                let ch = cpu.reg(Reg::R1) as usize;
+                if ch < 8 {
+                    self.channel_solo[ch] = cpu.reg(Reg::R2) != 0;
+                }
+                cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
+            }
+            Some(AudioFuncId::SlMuteSoloGetChannelSolo) => {
+                let ch = cpu.reg(Reg::R1) as usize;
+                let p_solo = GuestAddr::new(cpu.reg(Reg::R2));
+                if p_solo.as_u32() != 0 {
+                    mem.write_u32(p_solo, u32::from(ch < 8 && self.channel_solo[ch]))?;
                 }
                 cpu.set_reg(Reg::R0, SL_RESULT_SUCCESS);
             }
@@ -1177,5 +1379,62 @@ mod tests {
         assert_eq!(audio.format.channels, 1);
         assert_eq!(audio.format.sample_rate_hz, 22050);
         assert_eq!(audio.format.bits_per_sample, 16);
+    }
+
+    #[test]
+    fn test_audio_opensles_rate_seek_prefetch_mutesolo_and_media_sources() {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x8000);
+        let stub_base = GuestAddr::new(0x2000);
+        let mut audio = AudioBridge::with_stub_base(stub_base);
+        audio.install_stubs(&mut mem).unwrap();
+        let mut cpu = CpuState::new();
+
+        // Create player with URI data locator
+        let uri_str = GuestAddr::new(0x3000);
+        mem.write_bytes(uri_str, b"file:///sdcard/music.ogg\0").unwrap();
+        let loc = GuestAddr::new(0x3100);
+        mem.write_u32(loc, 0x0000_0001).unwrap(); // SL_DATALOCATOR_URI
+        mem.write_u32(loc.add(4), uri_str.as_u32()).unwrap();
+        let src = GuestAddr::new(0x3200);
+        mem.write_u32(src, loc.as_u32()).unwrap();
+        mem.write_u32(src.add(4), 0).unwrap();
+        cpu.set_reg(Reg::R1, 0x3300);
+        cpu.set_reg(Reg::R2, src.as_u32());
+        audio.handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::SlEngineCreateAudioPlayer as u32), &mut cpu, &mut mem).unwrap();
+        assert_eq!(audio.media_uri.as_deref(), Some("file:///sdcard/music.ogg"));
+
+        // Verify all 4 new IIDs resolve via GetInterface
+        for (iid_off, expected_itf) in [(0x660, 0x1500), (0x670, 0x1550), (0x680, 0x15A0), (0x690, 0x1600)] {
+            let out = GuestAddr::new(0x3400);
+            cpu.set_reg(Reg::R0, stub_base.add(0x1100).as_u32());
+            cpu.set_reg(Reg::R1, stub_base.add(iid_off).as_u32());
+            cpu.set_reg(Reg::R2, out.as_u32());
+            audio.handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::SlObjectGetInterface as u32), &mut cpu, &mut mem).unwrap();
+            assert_eq!(mem.read_u32(out).unwrap(), stub_base.add(expected_itf).as_u32());
+        }
+
+        // Rate / Seek / Prefetch / MuteSolo round-trip
+        cpu.set_reg(Reg::R1, 1500);
+        audio.handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::SlRateSetRate as u32), &mut cpu, &mut mem).unwrap();
+        cpu.set_reg(Reg::R1, 0x3420);
+        audio.handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::SlRateGetRate as u32), &mut cpu, &mut mem).unwrap();
+        assert_eq!(mem.read_u16(GuestAddr::new(0x3420)).unwrap(), 1500);
+
+        cpu.set_reg(Reg::R1, 4200);
+        audio.handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::SlSeekSetPosition as u32), &mut cpu, &mut mem).unwrap();
+        cpu.set_reg(Reg::R1, 1);
+        cpu.set_reg(Reg::R2, 100);
+        cpu.set_reg(Reg::R3, 9000);
+        audio.handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::SlSeekSetLoop as u32), &mut cpu, &mut mem).unwrap();
+        assert_eq!(audio.seek_position_ms, 4200);
+        assert!(audio.loop_enabled);
+
+        cpu.set_reg(Reg::R1, 0);
+        cpu.set_reg(Reg::R2, 1);
+        audio.handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::SlMuteSoloSetChannelMute as u32), &mut cpu, &mut mem).unwrap();
+        cpu.set_reg(Reg::R1, 0);
+        cpu.set_reg(Reg::R2, 0x3430);
+        audio.handle_svc(AUDIO_SVC_MAGIC | (AudioFuncId::SlMuteSoloGetChannelMute as u32), &mut cpu, &mut mem).unwrap();
+        assert_eq!(mem.read_u32(GuestAddr::new(0x3430)).unwrap(), 1);
     }
 }

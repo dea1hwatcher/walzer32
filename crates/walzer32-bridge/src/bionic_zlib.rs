@@ -39,33 +39,9 @@ pub mod zstream_off {
     pub const RESERVED: u32 = 52;
 }
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if crc & 1 != 0 {
-                crc = 0xEDB8_8320 ^ (crc >> 1);
-            } else {
-                crc >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
 /// Standard IEEE 802.3 incremental CRC32 matching zlib `crc32(crc, buf, len)`.
 pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
-    let mut c = !crc;
-    for &b in data {
-        c = CRC32_TABLE[((c ^ (b as u32)) & 0xFF) as usize] ^ (c >> 8);
-    }
-    !c
+    walzer32_core::crc32_ieee_update(crc, data)
 }
 
 /// Computes `zlib` Adler-32 checksum.
