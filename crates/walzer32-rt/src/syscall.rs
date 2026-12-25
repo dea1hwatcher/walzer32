@@ -24,6 +24,7 @@ pub mod nr {
     pub const _LLSEEK: u32 = 140;
     pub const WRITEV: u32 = 146;
     pub const NANOSLEEP: u32 = 162;
+    pub const MREMAP: u32 = 163;
     pub const RT_SIGRETURN: u32 = 173;
     pub const RT_SIGACTION: u32 = 174;
     pub const RT_SIGPROCMASK: u32 = 175;
@@ -56,12 +57,17 @@ pub mod nr {
     pub const SCHED_GETAFFINITY: u32 = 242;
     pub const EPOLL_CTL: u32 = 251;
     pub const EPOLL_WAIT: u32 = 252;
+    pub const PSELECT6: u32 = 335;
     pub const EPOLL_PWAIT: u32 = 346;
+    pub const TIMERFD_CREATE: u32 = 350;
+    pub const TIMERFD_SETTIME: u32 = 353;
+    pub const TIMERFD_GETTIME: u32 = 354;
+    pub const EVENTFD2: u32 = 356;
     pub const EPOLL_CREATE1: u32 = 357;
-    pub const TIMERFD_CREATE: u32 = 358;
+    pub const DUP3: u32 = 358;
     pub const PIPE2: u32 = 359;
-    pub const TIMERFD_SETTIME: u32 = 360;
-    pub const TIMERFD_GETTIME: u32 = 361;
+    pub const INOTIFY_INIT1: u32 = 360;
+    pub const PREADV: u32 = 361;
     pub const GETRANDOM: u32 = 384;
     pub const MEMFD_CREATE: u32 = 385;
     pub const STATX: u32 = 397;
@@ -79,6 +85,12 @@ pub mod ashmem_cmd {
     pub const ASHMEM_SET_PROT_MASK_64: u32 = 0x40087705;
     pub const ASHMEM_GET_PROT_MASK: u32 = 0x7706;
     pub const ASHMEM_IS_INITIALIZED: u32 = 0x770B;
+}
+
+/// Linux `mremap(2)` flag constants.
+pub mod mremap_flags {
+    pub const MREMAP_MAYMOVE: u32 = 1;
+    pub const MREMAP_FIXED: u32 = 2;
 }
 
 /// Linux Futex operation constants

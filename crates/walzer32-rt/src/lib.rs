@@ -23,15 +23,16 @@ pub use async_jit::{
 };
 pub use cache::{ConcurrentJitCache, JitCache};
 pub use engine::{
-    DbtEngine, DefaultSyscallHandler, EngineError, EngineStepResult, PendingClone, SharedJit,
-    SyscallHandler,
+    install_kuser_helpers, DbtEngine, DefaultSyscallHandler, EngineError, EngineStepResult,
+    PendingClone, SharedJit, SyscallHandler, KUSER_CMPXCHG_ADDR, KUSER_GET_TLS_ADDR,
+    KUSER_HELPER_VERSION, KUSER_HELPER_VERSION_ADDR, KUSER_MEMORY_BARRIER_ADDR, KUSER_PAGE_ADDR,
 };
 pub use futex::{FutexError, FutexManager, FUTEX_WAIT, FUTEX_WAKE, FUTEX_REQUEUE};
 pub use jit_memory::{JitPage, flush_icache, PAGE_SIZE};
 pub use jit_pool::{CommittedBlock, HostCodePtr, JitPool};
 pub use signals::{FaultOrigin, SignalManager};
 pub use signals::take_fastmem_fault;
-pub use syscall::{futex_op, nr, SyscallArgs};
+pub use syscall::{futex_op, mremap_flags, nr, SyscallArgs};
 pub use telemetry::TelemetryManager;
 pub use thread::{DEFAULT_THREAD_STACK_SIZE, MAIN_THREAD_TID, ThreadDescriptor, ThreadManager};
 pub use tombstone::{

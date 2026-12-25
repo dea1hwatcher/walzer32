@@ -95,17 +95,7 @@ pub fn read_cstring_from_mem(
     addr: GuestAddr,
     max_len: usize,
 ) -> Result<String, MemoryError> {
-    let mut bytes = Vec::new();
-    let mut offset = 0;
-    while offset < max_len {
-        let b = mem.read_u8(addr.add(offset as u32))?;
-        if b == 0 {
-            break;
-        }
-        bytes.push(b);
-        offset += 1;
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    walzer32_core::read_guest_cstring(mem, addr, max_len)
 }
 
 /// A 64KB sliding buffer cache window for read-only file descriptors to accelerate small reads

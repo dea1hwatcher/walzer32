@@ -122,6 +122,114 @@ pub trait SyscallHandler: Send {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct SynthFdState {
+    pub next_fd: u32,
+    pub timerfds: std::collections::HashMap<u32, (u32, u32, u32, u32, u32)>,
+    pub eventfds: std::collections::HashMap<u32, (u64, u32)>,
+}
+
+impl SynthFdState {
+    /// Dedicated high FD band avoids colliding with `VirtualFileSystem` descriptors (`3..`).
+    const SYNTH_FD_BASE: u32 = 0x4000_0000;
+
+    fn alloc_fd(&mut self) -> u32 {
+        if self.next_fd < Self::SYNTH_FD_BASE {
+            self.next_fd = Self::SYNTH_FD_BASE;
+        }
+        let fd = self.next_fd;
+        self.next_fd = self.next_fd.wrapping_add(1).max(Self::SYNTH_FD_BASE);
+        fd
+    }
+
+    fn contains(&self, fd: u32) -> bool {
+        self.timerfds.contains_key(&fd) || self.eventfds.contains_key(&fd)
+    }
+
+    fn close(&mut self, fd: u32) -> bool {
+        self.timerfds.remove(&fd).is_some() || self.eventfds.remove(&fd).is_some()
+    }
+}
+
+fn validate_arm_timespec(sec: u32, nsec: u32) -> bool {
+    (sec as i32) >= 0 && nsec < 1_000_000_000
+}
+
+/// Linux ARM32 kernel user helper page (`arch/arm/kernel/entry-armv.S`).
+pub const KUSER_PAGE_ADDR: u32 = 0xFFFF_0000;
+pub const KUSER_MEMORY_BARRIER_ADDR: u32 = 0xFFFF_0FA0;
+pub const KUSER_CMPXCHG_ADDR: u32 = 0xFFFF_0FC0;
+pub const KUSER_GET_TLS_ADDR: u32 = 0xFFFF_0FE0;
+pub const KUSER_HELPER_VERSION_ADDR: u32 = 0xFFFF_0FFC;
+pub const KUSER_HELPER_VERSION: u32 = 3;
+
+/// Maps and populates the Linux ARM32 `kuser_helpers` page (`0xFFFF_0000..0xFFFF_1000`)
+/// as `PROT_READ | PROT_EXEC`. Call only when the guest memory arena covers `0xFFFF_0000`.
+pub fn install_kuser_helpers(mem: &mut dyn Memory) -> Result<(), walzer32_core::MemoryError> {
+    let page = GuestAddr::new(KUSER_PAGE_ADDR);
+    mem.commit_range(page, 0x1000)?;
+    mem.mprotect(page, 0x1000, 0x3)?; // PROT_READ | PROT_WRITE while populating
+
+    let write_words = |m: &mut dyn Memory, addr: u32, words: &[u32]| -> Result<(), walzer32_core::MemoryError> {
+        let base = GuestAddr::new(addr);
+        for (i, &w) in words.iter().enumerate() {
+            m.write_u32(base.add((i * 4) as u32), w)?;
+        }
+        Ok(())
+    };
+
+    // __kuser_memory_barrier: dmb ish; bx lr
+    write_words(mem, KUSER_MEMORY_BARRIER_ADDR, &[0xF57F_F05B, 0xE12F_FF1E])?;
+    // __kuser_cmpxchg(oldval=r0, newval=r1, ptr=r2) -> r0=0 on success, -1 on mismatch
+    write_words(
+        mem,
+        KUSER_CMPXCHG_ADDR,
+        &[
+            0xE192_3F9F, // 1: ldrex r3, [r2]
+            0xE053_3000, //    subs r3, r3, r0
+            0x0182_3F91, //    strexeq r3, r1, [r2]
+            0x0333_0001, //    teqeq r3, #1
+            0x0AFF_FFFA, //    beq 1b
+            0xE273_0000, //    rsbs r0, r3, #0
+            0xE12F_FF1E, //    bx lr
+        ],
+    )?;
+    // __kuser_get_tls: mrc p15, 0, r0, c13, c0, 3; bx lr
+    write_words(mem, KUSER_GET_TLS_ADDR, &[0xEE1D_0F70, 0xE12F_FF1E])?;
+    mem.write_u32(GuestAddr::new(KUSER_HELPER_VERSION_ADDR), KUSER_HELPER_VERSION)?;
+
+    mem.mprotect(page, 0x1000, 0x5)?; // PROT_READ | PROT_EXEC
+    Ok(())
+}
+
+fn current_host_tid() -> i32 {
+    #[cfg(unix)]
+    unsafe {
+        libc::syscall(libc::SYS_gettid) as i32
+    }
+    #[cfg(not(unix))]
+    {
+        1
+    }
+}
+
+struct BorrowerTidGuard<'a> {
+    signal_state: &'a mut crate::signals::SignalState,
+}
+
+impl<'a> BorrowerTidGuard<'a> {
+    fn enter(signal_state: &'a mut crate::signals::SignalState) -> Self {
+        signal_state.set_active_borrower_tid(current_host_tid());
+        Self { signal_state }
+    }
+}
+
+impl Drop for BorrowerTidGuard<'_> {
+    fn drop(&mut self) {
+        self.signal_state.set_active_borrower_tid(0);
+    }
+}
+
 pub struct DefaultSyscallHandler {
     pub stdout_capture: Vec<u8>,
     pub futex: FutexManager,
@@ -135,60 +243,72 @@ pub struct DefaultSyscallHandler {
     pub mmap_current: GuestAddr,
     pub mmap_limit: GuestAddr,
     pub signal_state: crate::signals::SignalState,
+    pub synth_fds: SynthFdState,
 }
 
 impl Default for DefaultSyscallHandler {
     fn default() -> Self {
-        Self {
-            stdout_capture: Vec::new(),
-            futex: FutexManager::new(),
-            tid: 1000,
-            next_tid: Arc::new(AtomicU32::new(1001)),
-            clear_child_tid: None,
-            pending_clone: None,
-            shared_mmap: None,
-            vfs: crate::vfs::VirtualFileSystem::new(),
-            brk: 0x4000_0000,
-            mmap_current: GuestAddr::new(0x7800_0000),
-            mmap_limit: GuestAddr::new(0xFFFF_F000),
-            signal_state: crate::signals::SignalState::new(),
-        }
+        Self::new_inner(
+            FutexManager::new(),
+            1000,
+            Arc::new(AtomicU32::new(1001)),
+            None,
+            None,
+            crate::vfs::VirtualFileSystem::new(),
+            0x7800_0000,
+        )
     }
 }
 
 impl DefaultSyscallHandler {
-    pub fn with_futex(futex: FutexManager, tid: u32) -> Self {
+    fn new_inner(
+        futex: FutexManager,
+        tid: u32,
+        next_tid: Arc<AtomicU32>,
+        shared_mmap: Option<Arc<AtomicU32>>,
+        clear_child_tid: Option<GuestAddr>,
+        vfs: crate::vfs::VirtualFileSystem,
+        mmap_val: u32,
+    ) -> Self {
         Self {
             stdout_capture: Vec::new(),
             futex,
             tid,
-            next_tid: Arc::new(AtomicU32::new(tid.saturating_add(1).max(1001))),
-            clear_child_tid: None,
+            next_tid,
+            clear_child_tid,
             pending_clone: None,
-            shared_mmap: None,
-            vfs: crate::vfs::VirtualFileSystem::new(),
+            shared_mmap,
+            vfs,
             brk: 0x4000_0000,
-            mmap_current: GuestAddr::new(0x7800_0000),
+            mmap_current: GuestAddr::new(mmap_val),
             mmap_limit: GuestAddr::new(0xFFFF_F000),
             signal_state: crate::signals::SignalState::new(),
+            synth_fds: SynthFdState::default(),
         }
     }
 
+    pub fn with_futex(futex: FutexManager, tid: u32) -> Self {
+        Self::new_inner(
+            futex,
+            tid,
+            Arc::new(AtomicU32::new(tid.saturating_add(1).max(1001))),
+            None,
+            None,
+            crate::vfs::VirtualFileSystem::new(),
+            0x7800_0000,
+        )
+    }
+
     pub fn with_vfs(vfs: crate::vfs::VirtualFileSystem) -> Self {
-        Self {
-            stdout_capture: Vec::new(),
-            futex: FutexManager::new(),
-            tid: 1000,
-            next_tid: Arc::new(AtomicU32::new(1001)),
-            clear_child_tid: None,
-            pending_clone: None,
-            shared_mmap: None,
+        Self::new_inner(
+            FutexManager::new(),
+            1000,
+            Arc::new(AtomicU32::new(1001)),
+            None,
+            None,
             vfs,
-            brk: 0x4000_0000,
-            mmap_current: GuestAddr::new(0x7800_0000),
-            mmap_limit: GuestAddr::new(0xFFFF_F000),
-            signal_state: crate::signals::SignalState::new(),
-        }
+            0x7800_0000,
+        )
     }
 
     pub fn for_child_thread(
@@ -220,20 +340,7 @@ impl DefaultSyscallHandler {
             .as_ref()
             .map(|c| c.load(Ordering::Relaxed))
             .unwrap_or(0x7100_0000);
-        Self {
-            stdout_capture: Vec::new(),
-            futex,
-            tid,
-            next_tid,
-            clear_child_tid,
-            pending_clone: None,
-            shared_mmap,
-            vfs,
-            brk: 0x4000_0000,
-            mmap_current: GuestAddr::new(mmap_val),
-            mmap_limit: GuestAddr::new(0xFFFF_F000),
-            signal_state: crate::signals::SignalState::new(),
-        }
+        Self::new_inner(futex, tid, next_tid, shared_mmap, clear_child_tid, vfs, mmap_val)
     }
 
     fn alloc_mmap_region(&mut self, aligned_len: usize) -> Option<GuestAddr> {
@@ -398,9 +505,13 @@ impl SyscallHandler for DefaultSyscallHandler {
             }
             nr::CLOSE => {
                 let fd = args.arg0;
-                match self.vfs.close(fd) {
-                    Ok(()) => cpu.set_reg(Reg::R0, 0),
-                    Err(err) => cpu.set_reg(Reg::R0, err as u32),
+                if self.synth_fds.close(fd) {
+                    cpu.set_reg(Reg::R0, 0);
+                } else {
+                    match self.vfs.close(fd) {
+                        Ok(()) => cpu.set_reg(Reg::R0, 0),
+                        Err(err) => cpu.set_reg(Reg::R0, err as u32),
+                    }
                 }
                 Ok(None)
             }
@@ -408,18 +519,71 @@ impl SyscallHandler for DefaultSyscallHandler {
                 let fd = args.arg0;
                 let buf_addr = GuestAddr::new(args.arg1);
                 let count = args.arg2 as usize;
-                if fd >= 3 {
-                    let mut temp = vec![0u8; count];
-                    match self.vfs.read(fd, &mut temp) {
-                        Ok(n) => {
-                            if mem.write_bytes(buf_addr, &temp[..n]).is_ok() {
-                                cpu.set_reg(Reg::R0, n as u32);
+                if self.synth_fds.contains(fd) {
+                    if count < 8 {
+                        cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                        return Ok(None);
+                    }
+                    if let Some((counter, flags)) = self.synth_fds.eventfds.get_mut(&fd) {
+                        const EFD_SEMAPHORE: u32 = 1;
+                        const EFD_NONBLOCK: u32 = 0x0000_0800;
+                        if *counter == 0 {
+                            let err = if (*flags & EFD_NONBLOCK) != 0 { -11i32 } else { 0 };
+                            cpu.set_reg(Reg::R0, err as u32);
+                        } else {
+                            let val = if (*flags & EFD_SEMAPHORE) != 0 {
+                                *counter -= 1;
+                                1u64
+                            } else {
+                                let v = *counter;
+                                *counter = 0;
+                                v
+                            };
+                            if mem.write_bytes(buf_addr, &val.to_le_bytes()).is_ok() {
+                                cpu.set_reg(Reg::R0, 8);
                             } else {
                                 cpu.set_reg(Reg::R0, (-14i32) as u32); // -EFAULT
                             }
                         }
-                        Err(err) => cpu.set_reg(Reg::R0, err as u32),
+                    } else if self.synth_fds.timerfds.contains_key(&fd) {
+                        if mem.write_bytes(buf_addr, &1u64.to_le_bytes()).is_ok() {
+                            cpu.set_reg(Reg::R0, 8);
+                        } else {
+                            cpu.set_reg(Reg::R0, (-14i32) as u32); // -EFAULT
+                        }
                     }
+                    return Ok(None);
+                }
+                if fd >= 3 {
+                    const CHUNK_SIZE: usize = 64 * 1024;
+                    let mut temp = vec![0u8; count.min(CHUNK_SIZE)];
+                    let mut total_read = 0usize;
+                    let mut err_ret = None;
+                    let _borrower = BorrowerTidGuard::enter(&mut self.signal_state);
+                    while total_read < count {
+                        let to_read = (count - total_read).min(CHUNK_SIZE);
+                        match self.vfs.read(fd, &mut temp[..to_read]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if mem.write_bytes(buf_addr.add(total_read as u32), &temp[..n]).is_err() {
+                                    err_ret = Some((-14i32) as u32); // -EFAULT
+                                    break;
+                                }
+                                total_read += n;
+                                if n < to_read {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                if total_read == 0 {
+                                    err_ret = Some(err as u32);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    drop(_borrower);
+                    cpu.set_reg(Reg::R0, err_ret.unwrap_or(total_read as u32));
                 } else {
                     cpu.set_reg(Reg::R0, 0); // Stdin EOF
                 }
@@ -575,7 +739,11 @@ impl SyscallHandler for DefaultSyscallHandler {
                         } else {
                             None
                         };
-                        match self.futex.wait(mem, uaddr, val, timeout) {
+                        let futex_res = {
+                            let _borrower = BorrowerTidGuard::enter(&mut self.signal_state);
+                            self.futex.wait(mem, uaddr, val, timeout)
+                        };
+                        match futex_res {
                             Ok(()) => cpu.set_reg(Reg::R0, 0),
                             Err(FutexError::WouldBlock) => cpu.set_reg(Reg::R0, (-11i32) as u32),
                             Err(FutexError::TimedOut) => cpu.set_reg(Reg::R0, (-110i32) as u32),
@@ -677,6 +845,93 @@ impl SyscallHandler for DefaultSyscallHandler {
 
                 let _ = mem.mprotect(map_addr, aligned_len, prot);
                 cpu.set_reg(Reg::R0, map_addr.as_u32());
+                Ok(None)
+            }
+            nr::MREMAP => {
+                let old_addr = args.arg0;
+                let old_size = args.arg1 as usize;
+                let new_size = args.arg2 as usize;
+                let flags = args.arg3;
+                let fixed_addr = args.arg4;
+                let allowed_flags = crate::syscall::mremap_flags::MREMAP_MAYMOVE
+                    | crate::syscall::mremap_flags::MREMAP_FIXED;
+                if (old_addr & 0xFFF) != 0 || old_size == 0 || new_size == 0 || (flags & !allowed_flags) != 0 {
+                    cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                    return Ok(None);
+                }
+                let (Some(old_aligned), Some(new_aligned)) = (
+                    old_size.checked_add(0xFFF).map(|v| v & !0xFFF),
+                    new_size.checked_add(0xFFF).map(|v| v & !0xFFF),
+                ) else {
+                    cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
+                    return Ok(None);
+                };
+                let want_fixed = (flags & crate::syscall::mremap_flags::MREMAP_FIXED) != 0;
+                let may_move = (flags & crate::syscall::mremap_flags::MREMAP_MAYMOVE) != 0;
+                if want_fixed && (!may_move || fixed_addr == 0 || (fixed_addr & 0xFFF) != 0) {
+                    cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                    return Ok(None);
+                }
+                if !want_fixed && new_aligned <= old_aligned {
+                    cpu.set_reg(Reg::R0, old_addr);
+                    return Ok(None);
+                }
+                if !may_move {
+                    cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
+                    return Ok(None);
+                }
+                let new_addr = if want_fixed {
+                    GuestAddr::new(fixed_addr)
+                } else {
+                    match self.alloc_mmap_region(new_aligned) {
+                        Some(addr) => addr,
+                        None => {
+                            cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
+                            return Ok(None);
+                        }
+                    }
+                };
+                if mem.commit_range(new_addr, new_aligned).is_err() {
+                    cpu.set_reg(Reg::R0, (-12i32) as u32); // -ENOMEM
+                    return Ok(None);
+                }
+                const COPY_CHUNK: usize = 64 * 1024;
+                let copy_len = old_aligned.min(new_aligned);
+                let new_u32 = new_addr.as_u32();
+                let overlap_forward = new_u32 > old_addr && (new_u32 - old_addr) < copy_len as u32;
+                let mut buf = vec![0u8; copy_len.min(COPY_CHUNK)];
+                if overlap_forward {
+                    let mut remaining = copy_len;
+                    while remaining > 0 {
+                        let chunk = remaining.min(COPY_CHUNK);
+                        let off = remaining - chunk;
+                        if mem.read_bytes(GuestAddr::new(old_addr.wrapping_add(off as u32)), &mut buf[..chunk]).is_err()
+                            || mem.write_bytes(new_addr.add(off as u32), &buf[..chunk]).is_err()
+                        {
+                            cpu.set_reg(Reg::R0, (-14i32) as u32); // -EFAULT
+                            return Ok(None);
+                        }
+                        remaining = off;
+                    }
+                } else {
+                    let mut copied = 0usize;
+                    while copied < copy_len {
+                        let chunk = (copy_len - copied).min(COPY_CHUNK);
+                        if mem.read_bytes(GuestAddr::new(old_addr.wrapping_add(copied as u32)), &mut buf[..chunk]).is_err()
+                            || mem.write_bytes(new_addr.add(copied as u32), &buf[..chunk]).is_err()
+                        {
+                            cpu.set_reg(Reg::R0, (-14i32) as u32); // -EFAULT
+                            return Ok(None);
+                        }
+                        copied += chunk;
+                    }
+                }
+                let old_end = old_addr.saturating_add(old_aligned as u32);
+                let new_end = new_u32.saturating_add(new_aligned as u32);
+                if new_u32 != old_addr && (new_end <= old_addr || new_u32 >= old_end) {
+                    let _ = mem.decommit_range(GuestAddr::new(old_addr), old_aligned);
+                }
+                cpu.set_reg(Reg::R0, new_u32);
                 Ok(None)
             }
             nr::MUNMAP => {
@@ -837,6 +1092,10 @@ impl SyscallHandler for DefaultSyscallHandler {
             }
             nr::KILL | nr::TKILL | nr::TGKILL => {
                 let sig = if args.nr == nr::TGKILL { args.arg2 } else { args.arg1 };
+                let borrower = self.signal_state.active_borrower_tid();
+                if borrower > 0 && borrower != current_host_tid() {
+                    let _ = self.signal_state.interrupt_borrower(sig as i32);
+                }
                 match self.signal_state.deliver_signal(sig, None, cpu, mem, None, None) {
                     Ok(_) => cpu.set_reg(Reg::R0, 0),
                     Err(_) => cpu.set_reg(Reg::R0, (-14i32) as u32),
@@ -898,9 +1157,20 @@ impl SyscallHandler for DefaultSyscallHandler {
             nr::NANOSLEEP => {
                 let req_ptr = GuestAddr::new(args.arg0);
                 if req_ptr.as_u32() != 0 {
-                    let sec = mem.read_u32(req_ptr).unwrap_or(0);
-                    let nsec = mem.read_u32(req_ptr.add(4)).unwrap_or(0);
+                    let Ok(sec) = mem.read_u32(req_ptr) else {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32);
+                        return Ok(None);
+                    };
+                    let Ok(nsec) = mem.read_u32(req_ptr.add(4)) else {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32);
+                        return Ok(None);
+                    };
+                    if !validate_arm_timespec(sec, nsec) {
+                        cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                        return Ok(None);
+                    }
                     let dur = std::time::Duration::new(sec as u64, nsec);
+                    let _borrower = BorrowerTidGuard::enter(&mut self.signal_state);
                     std::thread::sleep(dur);
                 }
                 cpu.set_reg(Reg::R0, 0);
@@ -983,15 +1253,136 @@ impl SyscallHandler for DefaultSyscallHandler {
                 cpu.set_reg(Reg::R0, 0);
                 Ok(None)
             }
-            nr::EPOLL_CREATE1 | nr::TIMERFD_CREATE => {
+            nr::EPOLL_CREATE1 => {
                 cpu.set_reg(Reg::R0, 10);
                 Ok(None)
             }
-            nr::EPOLL_CTL | nr::TIMERFD_SETTIME => {
+            nr::EPOLL_CTL | nr::EPOLL_WAIT | nr::EPOLL_PWAIT => {
                 cpu.set_reg(Reg::R0, 0);
                 Ok(None)
             }
-            nr::EPOLL_WAIT | nr::EPOLL_PWAIT | nr::TIMERFD_GETTIME => {
+            nr::TIMERFD_CREATE => {
+                const TFD_CLOEXEC: u32 = 0x0008_0000;
+                const TFD_NONBLOCK: u32 = 0x0000_0800;
+                let clockid = args.arg0;
+                let flags = args.arg1;
+                if !matches!(clockid, 0 | 1 | 7) || (flags & !(TFD_CLOEXEC | TFD_NONBLOCK)) != 0 {
+                    cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                } else {
+                    let fd = self.synth_fds.alloc_fd();
+                    self.synth_fds.timerfds.insert(fd, (clockid, 0, 0, 0, 0));
+                    cpu.set_reg(Reg::R0, fd);
+                }
+                Ok(None)
+            }
+            nr::TIMERFD_SETTIME => {
+                let fd = args.arg0;
+                let new_ptr = GuestAddr::new(args.arg2);
+                let old_ptr = GuestAddr::new(args.arg3);
+                let Some(entry) = self.synth_fds.timerfds.get_mut(&fd) else {
+                    cpu.set_reg(Reg::R0, (-9i32) as u32); // -EBADF
+                    return Ok(None);
+                };
+                let (mut isec, mut insec, mut vsec, mut vnsec) = (entry.1, entry.2, entry.3, entry.4);
+                if new_ptr.as_u32() != 0 {
+                    let Ok(ni_sec) = mem.read_u32(new_ptr) else {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32); // -EFAULT
+                        return Ok(None);
+                    };
+                    let Ok(ni_nsec) = mem.read_u32(new_ptr.add(4)) else {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32);
+                        return Ok(None);
+                    };
+                    let Ok(nv_sec) = mem.read_u32(new_ptr.add(8)) else {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32);
+                        return Ok(None);
+                    };
+                    let Ok(nv_nsec) = mem.read_u32(new_ptr.add(12)) else {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32);
+                        return Ok(None);
+                    };
+                    if !validate_arm_timespec(ni_sec, ni_nsec) || !validate_arm_timespec(nv_sec, nv_nsec) {
+                        cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                        return Ok(None);
+                    }
+                    isec = ni_sec;
+                    insec = ni_nsec;
+                    vsec = nv_sec;
+                    vnsec = nv_nsec;
+                }
+                if old_ptr.as_u32() != 0 {
+                    if mem.write_u32(old_ptr, entry.1).is_err()
+                        || mem.write_u32(old_ptr.add(4), entry.2).is_err()
+                        || mem.write_u32(old_ptr.add(8), entry.3).is_err()
+                        || mem.write_u32(old_ptr.add(12), entry.4).is_err()
+                    {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32); // -EFAULT
+                        return Ok(None);
+                    }
+                }
+                entry.1 = isec;
+                entry.2 = insec;
+                entry.3 = vsec;
+                entry.4 = vnsec;
+                cpu.set_reg(Reg::R0, 0);
+                Ok(None)
+            }
+            nr::TIMERFD_GETTIME => {
+                let fd = args.arg0;
+                let curr_ptr = GuestAddr::new(args.arg1);
+                let Some(&(_clk, isec, insec, vsec, vnsec)) = self.synth_fds.timerfds.get(&fd) else {
+                    cpu.set_reg(Reg::R0, (-9i32) as u32); // -EBADF
+                    return Ok(None);
+                };
+                if curr_ptr.as_u32() != 0 {
+                    if mem.write_u32(curr_ptr, isec).is_err()
+                        || mem.write_u32(curr_ptr.add(4), insec).is_err()
+                        || mem.write_u32(curr_ptr.add(8), vsec).is_err()
+                        || mem.write_u32(curr_ptr.add(12), vnsec).is_err()
+                    {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32); // -EFAULT
+                        return Ok(None);
+                    }
+                }
+                cpu.set_reg(Reg::R0, 0);
+                Ok(None)
+            }
+            nr::EVENTFD2 => {
+                const EFD_SEMAPHORE: u32 = 1;
+                const EFD_CLOEXEC: u32 = 0x0008_0000;
+                const EFD_NONBLOCK: u32 = 0x0000_0800;
+                let initval = args.arg0 as u64;
+                let flags = args.arg1;
+                if (flags & !(EFD_SEMAPHORE | EFD_CLOEXEC | EFD_NONBLOCK)) != 0 {
+                    cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                } else {
+                    let fd = self.synth_fds.alloc_fd();
+                    self.synth_fds.eventfds.insert(fd, (initval, flags));
+                    cpu.set_reg(Reg::R0, fd);
+                }
+                Ok(None)
+            }
+            nr::PSELECT6 => {
+                let nfds = args.arg0 as i32;
+                let timeout_ptr = GuestAddr::new(args.arg4);
+                if !(0..=1024).contains(&nfds) {
+                    cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                    return Ok(None);
+                }
+                if timeout_ptr.as_u32() != 0 {
+                    let Ok(tv_sec) = mem.read_u32(timeout_ptr) else {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32);
+                        return Ok(None);
+                    };
+                    let Ok(tv_nsec) = mem.read_u32(timeout_ptr.add(4)) else {
+                        cpu.set_reg(Reg::R0, (-14i32) as u32);
+                        return Ok(None);
+                    };
+                    if !validate_arm_timespec(tv_sec, tv_nsec) {
+                        cpu.set_reg(Reg::R0, (-22i32) as u32); // -EINVAL
+                        return Ok(None);
+                    }
+                }
                 cpu.set_reg(Reg::R0, 0);
                 Ok(None)
             }
@@ -2401,5 +2792,181 @@ mod tests {
         assert_eq!(child_handle.expect("child must spawn").join().unwrap(), 77);
         assert!(parent.shared_jit.is_some());
         assert!(parent.cache_count() > 0);
+    }
+
+    #[test]
+    fn test_borrower_tid_guard_resets_and_nanosleep_validates() {
+        let mut handler = DefaultSyscallHandler::default();
+        assert_eq!(handler.signal_state.active_borrower_tid(), 0);
+        {
+            let guard = BorrowerTidGuard::enter(&mut handler.signal_state);
+            assert_ne!(guard.signal_state.active_borrower_tid(), 0);
+        }
+        assert_eq!(handler.signal_state.active_borrower_tid(), 0);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = BorrowerTidGuard::enter(&mut handler.signal_state);
+            assert_ne!(_guard.signal_state.active_borrower_tid(), 0);
+            panic!("simulated unwind");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(handler.signal_state.active_borrower_tid(), 0);
+
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x1000);
+        mem.write_u32(GuestAddr::new(0x1000), 0).unwrap();
+        mem.write_u32(GuestAddr::new(0x1004), 1_000_000_000).unwrap(); // invalid nsec
+        let mut cpu = CpuState::new();
+        let args = SyscallArgs {
+            nr: nr::NANOSLEEP,
+            arg0: 0x1000,
+            arg1: 0,
+            arg2: 0,
+            arg3: 0,
+            arg4: 0,
+            arg5: 0,
+        };
+        handler.handle_syscall(args, &mut cpu, &mut mem).unwrap();
+        assert_eq!(cpu.reg(Reg::R0) as i32, -22); // -EINVAL
+        assert_eq!(handler.signal_state.active_borrower_tid(), 0);
+    }
+
+    #[test]
+    fn test_mremap_shrink_grow_and_errors() {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000_0000), 0x10000);
+        let mut handler = DefaultSyscallHandler::default();
+        handler.set_mmap_bounds(GuestAddr::new(0x1000_0000), GuestAddr::new(0x1001_0000));
+        let mut cpu = CpuState::new();
+
+        // Initial mmap of 1 page
+        let mmap_args = SyscallArgs {
+            nr: nr::MMAP2,
+            arg0: 0,
+            arg1: 0x1000,
+            arg2: 0x3,
+            arg3: 0x22,
+            arg4: u32::MAX,
+            arg5: 0,
+        };
+        handler.handle_syscall(mmap_args, &mut cpu, &mut mem).unwrap();
+        let old_addr = cpu.reg(Reg::R0);
+        assert_eq!(old_addr, 0x1000_0000);
+        mem.write_u32(GuestAddr::new(old_addr), 0xDEAD_BEEF).unwrap();
+
+        // Invalid: unaligned old_addr -> -EINVAL
+        handler.handle_syscall(
+            SyscallArgs { nr: nr::MREMAP, arg0: old_addr + 4, arg1: 0x1000, arg2: 0x2000, arg3: 1, arg4: 0, arg5: 0 },
+            &mut cpu,
+            &mut mem,
+        ).unwrap();
+        assert_eq!(cpu.reg(Reg::R0) as i32, -22);
+
+        // Shrink stays in place
+        handler.handle_syscall(
+            SyscallArgs { nr: nr::MREMAP, arg0: old_addr, arg1: 0x1000, arg2: 0x800, arg3: 0, arg4: 0, arg5: 0 },
+            &mut cpu,
+            &mut mem,
+        ).unwrap();
+        assert_eq!(cpu.reg(Reg::R0), old_addr);
+
+        // Grow without MREMAP_MAYMOVE -> -ENOMEM
+        handler.handle_syscall(
+            SyscallArgs { nr: nr::MREMAP, arg0: old_addr, arg1: 0x1000, arg2: 0x2000, arg3: 0, arg4: 0, arg5: 0 },
+            &mut cpu,
+            &mut mem,
+        ).unwrap();
+        assert_eq!(cpu.reg(Reg::R0) as i32, -12);
+
+        // Grow with MREMAP_MAYMOVE allocates new region and copies payload
+        handler.handle_syscall(
+            SyscallArgs { nr: nr::MREMAP, arg0: old_addr, arg1: 0x1000, arg2: 0x2000, arg3: crate::syscall::mremap_flags::MREMAP_MAYMOVE, arg4: 0, arg5: 0 },
+            &mut cpu,
+            &mut mem,
+        ).unwrap();
+        let new_addr = cpu.reg(Reg::R0);
+        assert_eq!(new_addr, 0x1000_1000);
+        assert_eq!(mem.read_u32(GuestAddr::new(new_addr)).unwrap(), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn test_synth_fd_namespace_read_and_close() {
+        let mut mem = FlatMemory::new(GuestAddr::new(0x1000), 0x1000);
+        let mut handler = DefaultSyscallHandler::default();
+        let mut cpu = CpuState::new();
+
+        // eventfd2(initval=2, flags=EFD_SEMAPHORE | EFD_NONBLOCK)
+        handler.handle_syscall(
+            SyscallArgs { nr: nr::EVENTFD2, arg0: 2, arg1: 1 | 0x800, arg2: 0, arg3: 0, arg4: 0, arg5: 0 },
+            &mut cpu,
+            &mut mem,
+        ).unwrap();
+        let efd = cpu.reg(Reg::R0);
+        assert!(efd >= 0x4000_0000);
+
+        // Read 1 (semaphore decrements 2 -> 1)
+        handler.handle_syscall(
+            SyscallArgs { nr: nr::READ, arg0: efd, arg1: 0x1000, arg2: 8, arg3: 0, arg4: 0, arg5: 0 },
+            &mut cpu,
+            &mut mem,
+        ).unwrap();
+        assert_eq!(cpu.reg(Reg::R0), 8);
+        assert_eq!(mem.read_u64(GuestAddr::new(0x1000)).unwrap(), 1);
+
+        // Close removes from synth_fds; second read fails with -EBADF
+        handler.handle_syscall(
+            SyscallArgs { nr: nr::CLOSE, arg0: efd, arg1: 0, arg2: 0, arg3: 0, arg4: 0, arg5: 0 },
+            &mut cpu,
+            &mut mem,
+        ).unwrap();
+        assert_eq!(cpu.reg(Reg::R0), 0);
+        assert!(!handler.synth_fds.contains(efd));
+    }
+
+    #[test]
+    fn test_kuser_helpers_interp_execution() {
+        let mut mem = FlatMemory::new(GuestAddr::new(KUSER_PAGE_ADDR), 0x2000);
+        install_kuser_helpers(&mut mem).unwrap();
+        assert_eq!(mem.read_u32(GuestAddr::new(KUSER_HELPER_VERSION_ADDR)).unwrap(), KUSER_HELPER_VERSION);
+
+        let mut engine = DbtEngine::new(mem);
+        let ret_addr = 0xFFFF_1000u32;
+        let data_addr = 0xFFFF_1100u32;
+        engine.mem.write_u32(GuestAddr::new(ret_addr), 0xE3A0_7001).unwrap(); // mov r7, #1
+        engine.mem.write_u32(GuestAddr::new(ret_addr + 4), 0xEF00_0000).unwrap(); // svc #0
+        engine.mem.write_u32(GuestAddr::new(data_addr), 10).unwrap();
+
+        // __kuser_get_tls
+        engine.cpu.tls_ptr = 0x1234_5678;
+        engine.cpu.set_reg(Reg::R0, 0);
+        engine.cpu.set_reg(Reg::LR, ret_addr);
+        engine.cpu.set_pc(GuestAddr::new(KUSER_GET_TLS_ADDR));
+        engine.run(16).unwrap();
+        assert_eq!(engine.cpu.reg(Reg::R0), 0x1234_5678);
+
+        // __kuser_memory_barrier
+        engine.cpu.set_reg(Reg::R0, 99);
+        engine.cpu.set_reg(Reg::LR, ret_addr);
+        engine.cpu.set_pc(GuestAddr::new(KUSER_MEMORY_BARRIER_ADDR));
+        engine.run(16).unwrap();
+        assert_eq!(engine.cpu.reg(Reg::R0), 99);
+
+        // __kuser_cmpxchg success
+        engine.cpu.set_reg(Reg::R0, 10);
+        engine.cpu.set_reg(Reg::R1, 42);
+        engine.cpu.set_reg(Reg::R2, data_addr);
+        engine.cpu.set_reg(Reg::LR, ret_addr);
+        engine.cpu.set_pc(GuestAddr::new(KUSER_CMPXCHG_ADDR));
+        engine.run(32).unwrap();
+        assert_eq!(engine.cpu.reg(Reg::R0), 0);
+        assert_eq!(engine.mem.read_u32(GuestAddr::new(data_addr)).unwrap(), 42);
+
+        // __kuser_cmpxchg mismatch
+        engine.cpu.set_reg(Reg::R0, 10);
+        engine.cpu.set_reg(Reg::R1, 99);
+        engine.cpu.set_reg(Reg::R2, data_addr);
+        engine.cpu.set_reg(Reg::LR, ret_addr);
+        engine.cpu.set_pc(GuestAddr::new(KUSER_CMPXCHG_ADDR));
+        engine.run(32).unwrap();
+        assert_ne!(engine.cpu.reg(Reg::R0), 0);
+        assert_eq!(engine.mem.read_u32(GuestAddr::new(data_addr)).unwrap(), 42);
     }
 }

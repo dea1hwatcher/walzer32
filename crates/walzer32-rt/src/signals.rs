@@ -288,18 +288,21 @@ impl SignalManager {
             use libc::{sigaction, sigaltstack, stack_t, c_void, SIGBUS, SIGILL, SIGSEGV, SA_ONSTACK, SA_SIGINFO, SIGSTKSZ};
             use std::mem;
 
-            // 1. Allocate alternate signal stack (to survive guest stack overflow)
+            // 1. Allocate alternate signal stack (leak only after sigaltstack succeeds).
             let mut alt_stack: stack_t = unsafe { mem::zeroed() };
-            let stack_storage = Box::leak(vec![0u8; SIGSTKSZ * 2].into_boxed_slice());
+            let mut stack_storage = vec![0u8; SIGSTKSZ * 2].into_boxed_slice();
             alt_stack.ss_sp = stack_storage.as_mut_ptr() as *mut c_void;
             alt_stack.ss_size = stack_storage.len();
             alt_stack.ss_flags = 0;
 
             if unsafe { sigaltstack(&alt_stack, std::ptr::null_mut()) } != 0 {
+                SIGNAL_HANDLERS_ACTIVE.store(false, Ordering::SeqCst);
                 return Err("Failed to setup sigaltstack".into());
             }
+            let _leaked_stack = Box::leak(stack_storage);
 
-            // 2. Configure sigaction handler and preserve previous handlers (for ART chaining)
+            // 2. Configure sigaction handler and preserve previous handlers (for ART chaining).
+            // Roll back any installed handlers if a subsequent sigaction fails.
             let mut sa: sigaction = unsafe { mem::zeroed() };
             sa.sa_sigaction = host_signal_handler as *const () as usize;
             sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
@@ -307,18 +310,27 @@ impl SignalManager {
             unsafe {
                 let mut prev_segv: sigaction = mem::zeroed();
                 if sigaction(SIGSEGV, &sa, &mut prev_segv) != 0 {
+                    SIGNAL_HANDLERS_ACTIVE.store(false, Ordering::SeqCst);
                     return Err("Failed to install SIGSEGV handler".into());
                 }
                 PREV_SIGSEGV = Some(prev_segv);
 
                 let mut prev_bus: sigaction = mem::zeroed();
                 if sigaction(SIGBUS, &sa, &mut prev_bus) != 0 {
+                    let _ = sigaction(SIGSEGV, &prev_segv, std::ptr::null_mut());
+                    PREV_SIGSEGV = None;
+                    SIGNAL_HANDLERS_ACTIVE.store(false, Ordering::SeqCst);
                     return Err("Failed to install SIGBUS handler".into());
                 }
                 PREV_SIGBUS = Some(prev_bus);
 
                 let mut prev_ill: sigaction = mem::zeroed();
                 if sigaction(SIGILL, &sa, &mut prev_ill) != 0 {
+                    let _ = sigaction(SIGBUS, &prev_bus, std::ptr::null_mut());
+                    let _ = sigaction(SIGSEGV, &prev_segv, std::ptr::null_mut());
+                    PREV_SIGBUS = None;
+                    PREV_SIGSEGV = None;
+                    SIGNAL_HANDLERS_ACTIVE.store(false, Ordering::SeqCst);
                     return Err("Failed to install SIGILL handler".into());
                 }
                 PREV_SIGILL = Some(prev_ill);
@@ -515,6 +527,7 @@ pub struct GuestSigInfo {
     pub si_errno: i32,
     pub si_code: i32,
     pub si_addr: u32,
+    pub si_value: i32,
 }
 
 impl GuestSigInfo {
@@ -524,9 +537,22 @@ impl GuestSigInfo {
         LittleEndian::write_i32(&mut buf[4..8], self.si_errno);
         LittleEndian::write_i32(&mut buf[8..12], self.si_code);
         LittleEndian::write_u32(&mut buf[12..16], self.si_addr);
+        if self.si_value != 0 {
+            LittleEndian::write_i32(&mut buf[20..24], self.si_value);
+        }
         mem.write_bytes(addr, &buf)
     }
 }
+
+/// Returns `true` when the POSIX default disposition for `sig` terminates the process.
+pub fn is_default_fatal(sig: u32) -> bool {
+    matches!(
+        sig,
+        1..=16 | 24..=27 | 29..=31
+    )
+}
+
+pub const MAX_RT_QUEUE_LEN: usize = 256;
 
 /// Linux ARM32 `sigcontext` (84 bytes, 21 words)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -649,6 +675,23 @@ impl GuestUContext {
     }
 }
 
+/// Default Linux ARM32 `siginfo_t.si_code` for a delivered signal.
+fn default_si_code(sig: u32, fault_addr: Option<u32>) -> i32 {
+    match sig {
+        signal_nr::SIGSEGV => if fault_addr.is_some() { 1 } else { 0 }, // SEGV_MAPERR
+        signal_nr::SIGBUS => if fault_addr.is_some() { 2 } else { 0 },  // BUS_ADRERR
+        signal_nr::SIGILL => 1,                                         // ILL_ILLOPC
+        signal_nr::SIGFPE => 1,                                         // FPE_INTDIV
+        signal_nr::SIGTRAP => 1,                                        // TRAP_BRKPT
+        _ => 0,                                                         // SI_USER
+    }
+}
+
+#[inline]
+fn is_sync_fault_signal(sig: u32) -> bool {
+    matches!(sig, signal_nr::SIGSEGV | signal_nr::SIGBUS | signal_nr::SIGILL | signal_nr::SIGFPE)
+}
+
 /// Process-wide signal registration, masks, and signal frame delivery state
 #[derive(Debug, Clone)]
 pub struct SignalState {
@@ -657,6 +700,14 @@ pub struct SignalState {
     pub pending_mask: u64,
     pub alt_stack: GuestStackT,
     pub last_syscall: Option<crate::syscall::SyscallArgs>,
+    /// True while executing inside a delivered guest signal handler frame.
+    pub in_signal_handler: bool,
+    /// `(sig, pc, fault_addr)` of the most recent synchronous fault delivered.
+    pub last_fault: Option<(u32, u32, u32)>,
+    /// Host OS TID of the thread currently borrowing guest execution for blocking waits.
+    pub active_borrower_tid: i32,
+    /// Bounded FIFO queue for real-time signals (`32..=64`) preserving `si_value`.
+    pub rt_queue: std::collections::VecDeque<(u32, i32)>,
 }
 
 impl Default for SignalState {
@@ -673,7 +724,99 @@ impl SignalState {
             pending_mask: 0,
             alt_stack: GuestStackT::default(),
             last_syscall: None,
+            in_signal_handler: false,
+            last_fault: None,
+            active_borrower_tid: 0,
+            rt_queue: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Queues a signal. Standard signals (`1..32`) coalesce in `pending_mask`;
+    /// real-time signals (`32..=64`) preserve FIFO order and `si_value` up to `MAX_RT_QUEUE_LEN`.
+    pub fn enqueue_signal(&mut self, sig: u32, si_value: i32) -> bool {
+        if sig == 0 || sig > 64 {
+            return false;
+        }
+        self.pending_mask |= 1u64 << (sig - 1);
+        if sig >= 32 {
+            if self.rt_queue.len() >= MAX_RT_QUEUE_LEN {
+                return false;
+            }
+            self.rt_queue.push_back((sig, si_value));
+        }
+        true
+    }
+
+    /// Dequeues the next pending signal allowed by `unblocked_mask`, preserving
+    /// FIFO `si_value` order for real-time signals (`32..=64`).
+    pub fn dequeue_pending_signal(&mut self, unblocked_mask: u64) -> Option<(u32, i32)> {
+        if let Some(pos) = self.rt_queue.iter().position(|(s, _)| (unblocked_mask & (1u64 << (*s - 1))) != 0) {
+            let (sig, val) = self.rt_queue.remove(pos)?;
+            if !self.rt_queue.iter().any(|(s, _)| *s == sig) {
+                self.pending_mask &= !(1u64 << (sig - 1));
+            }
+            return Some((sig, val));
+        }
+        let ready = self.pending_mask & unblocked_mask;
+        if ready == 0 {
+            return None;
+        }
+        let bit = ready.trailing_zeros();
+        let sig = bit + 1;
+        self.pending_mask &= !(1u64 << bit);
+        Some((sig, 0))
+    }
+
+    fn take_rt_value(&mut self, sig: u32) -> i32 {
+        if sig < 32 {
+            return 0;
+        }
+        if let Some(pos) = self.rt_queue.iter().position(|(s, _)| *s == sig) {
+            let (_, val) = self.rt_queue.remove(pos).unwrap_or((sig, 0));
+            if !self.rt_queue.iter().any(|(s, _)| *s == sig) {
+                self.pending_mask &= !(1u64 << (sig - 1));
+            }
+            val
+        } else {
+            0
+        }
+    }
+
+    pub fn set_active_borrower_tid(&mut self, host_tid: i32) {
+        self.active_borrower_tid = host_tid;
+    }
+
+    pub fn active_borrower_tid(&self) -> i32 {
+        self.active_borrower_tid
+    }
+
+    /// Sends `host_sig` to the active borrower's real host OS TID so blocking
+    /// syscalls (`futex`, `nanosleep`, `read`) wake with `EINTR` instead of
+    /// signaling a parked carrier thread.
+    pub fn interrupt_borrower(&self, host_sig: i32) -> bool {
+        if self.active_borrower_tid <= 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        unsafe {
+            let pid = libc::getpid();
+            libc::syscall(libc::SYS_tgkill, pid, self.active_borrower_tid, host_sig) == 0
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = host_sig;
+            false
+        }
+    }
+
+    /// Returns true if `(sig, pc, fault_addr)` matches the previously delivered
+    /// synchronous fault (indicating a handler returned without fixing it).
+    pub fn is_repeated_fault(&self, sig: u32, pc: u32, fault_addr: u32) -> bool {
+        self.last_fault == Some((sig, pc, fault_addr))
+    }
+
+    pub fn clear_last_fault(&mut self) {
+        self.last_fault = None;
     }
 
     /// Sets or queries a signal action. Returns old action or -EINVAL (-22).
@@ -765,6 +908,10 @@ impl SignalState {
         if act.sa_handler == sig_actions::SIG_DFL {
             return Ok(false);
         }
+        // Stop retrying a synchronous fault raised from inside an active signal handler.
+        if self.in_signal_handler && is_sync_fault_signal(sig) {
+            return Ok(false);
+        }
 
         // Determine destination stack
         let target_sp = if (act.sa_flags & sa_flags::SA_ONSTACK) != 0 && self.alt_stack.is_enabled() {
@@ -780,11 +927,13 @@ impl SignalState {
         let frame_sp = GuestAddr::new((target_sp.wrapping_sub(256)) & !7);
 
         // 1. Write siginfo_t
+        let si_value = self.take_rt_value(sig);
         let siginfo = GuestSigInfo {
             si_signo: sig as i32,
             si_errno: 0,
-            si_code: 1, // e.g. SEGV_MAPERR / SI_USER
+            si_code: default_si_code(sig, fault_addr),
             si_addr: fault_addr.unwrap_or(0),
+            si_value,
         };
         siginfo.write_to_mem(mem, frame_sp)?;
 
@@ -851,7 +1000,7 @@ impl SignalState {
             frame_sp.add(240)
         };
 
-        // 4. Update CPU registers to enter signal handler
+        // 4. Update CPU registers to enter signal handler (honoring Thumb bit on LSB)
         cpu.set_reg(Reg::R0, sig);
         if (act.sa_flags & sa_flags::SA_SIGINFO) != 0 {
             cpu.set_reg(Reg::R1, frame_sp.as_u32());
@@ -859,7 +1008,19 @@ impl SignalState {
         }
         cpu.set_lr(restorer.as_u32());
         cpu.set_sp(frame_sp.as_u32());
-        cpu.set_pc(GuestAddr::new(act.sa_handler));
+        let is_thumb_handler = (act.sa_handler & 1) != 0;
+        cpu.set_pc(GuestAddr::new(act.sa_handler & !1));
+        let cpsr_bits = if is_thumb_handler {
+            cpu.cpsr.bits() | (1 << 5)
+        } else {
+            cpu.cpsr.bits() & !(1 << 5)
+        };
+        cpu.cpsr = walzer32_core::Cpsr::from_bits_retain(cpsr_bits);
+
+        self.in_signal_handler = true;
+        if is_sync_fault_signal(sig) {
+            self.last_fault = Some((sig, saved_pc, fault_addr.unwrap_or(0)));
+        }
 
         // 5. Update blocked signal mask
         self.blocked_mask |= act.sa_mask;
@@ -905,6 +1066,7 @@ impl SignalState {
         cpu.set_pc(GuestAddr::new(ucontext.uc_mcontext.arm_pc));
         cpu.cpsr = walzer32_core::Cpsr::from_bits_retain(ucontext.uc_mcontext.arm_cpsr);
         self.blocked_mask = ucontext.uc_sigmask;
+        self.in_signal_handler = false;
 
         Ok(())
     }
@@ -1248,5 +1410,351 @@ mod tests {
         assert_eq!(cpu.lr(), 0x2000_8888);
         assert_eq!(cpu.pc(), GuestAddr::new(0x2000_0100));
         assert_eq!(state.blocked_mask, 0); // Original mask restored!
+        assert!(!state.in_signal_handler);
+    }
+
+    #[test]
+    fn test_signal_thumb_handler_nested_guard_and_si_code() {
+        use walzer32_core::FlatMemory;
+        let mut mem = FlatMemory::new(GuestAddr::new(0x2000_0000), 0x40_000);
+        let mut cpu = CpuState::new();
+        cpu.set_sp(0x2002_0000);
+        cpu.set_pc(GuestAddr::new(0x2000_0200));
+
+        let mut state = SignalState::new();
+        state.set_active_borrower_tid(4242);
+        assert_eq!(state.active_borrower_tid(), 4242);
+
+        // Async signal writes SI_USER (0) and sets Thumb bit for odd handler address
+        state
+            .set_action(
+                signal_nr::SIGUSR1,
+                Some(GuestSigaction {
+                    sa_handler: 0x2000_0601, // Thumb
+                    sa_flags: sa_flags::SA_SIGINFO,
+                    sa_restorer: 0,
+                    sa_mask: 0,
+                }),
+            )
+            .unwrap();
+        assert!(state.deliver_signal(signal_nr::SIGUSR1, None, &mut cpu, &mut mem, None, None).unwrap());
+        assert_eq!(cpu.pc(), GuestAddr::new(0x2000_0600));
+        assert_ne!(cpu.cpsr.bits() & (1 << 5), 0);
+        assert_eq!(mem.read_u32(GuestAddr::new(cpu.reg(Reg::R1) + 8)).unwrap(), 0); // SI_USER
+        assert!(state.in_signal_handler);
+
+        // Nested synchronous fault inside active handler must NOT recurse
+        state
+            .set_action(
+                signal_nr::SIGSEGV,
+                Some(GuestSigaction {
+                    sa_handler: 0x2000_0700,
+                    sa_flags: sa_flags::SA_SIGINFO,
+                    sa_restorer: 0,
+                    sa_mask: 0,
+                }),
+            )
+            .unwrap();
+        assert!(!state.deliver_signal(signal_nr::SIGSEGV, Some(0x10), &mut cpu, &mut mem, None, None).unwrap());
+
+        // After sigreturn, synchronous fault delivers and records last_fault
+        state.restore_sigreturn(&mut cpu, &mem).unwrap();
+        assert!(!state.in_signal_handler);
+        assert!(state.deliver_signal(signal_nr::SIGSEGV, Some(0xDEAD), &mut cpu, &mut mem, None, None).unwrap());
+        assert!(state.is_repeated_fault(signal_nr::SIGSEGV, 0x2000_0200, 0xDEAD));
+        state.clear_last_fault();
+        assert!(!state.is_repeated_fault(signal_nr::SIGSEGV, 0x2000_0200, 0xDEAD));
+    }
+
+    #[test]
+    fn test_idle_signal_coordinator_between_calls_and_reentry_wait() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let coord = Arc::new(IdleSignalCoordinator::new());
+        let tid = 42u32;
+
+        // Enter & exit call -> thread transitions to BetweenCalls.
+        {
+            let _g = CallPhaseGuard::enter(&coord, tid);
+            assert_eq!(coord.phase(tid), ThreadExecPhase::InCall);
+            assert_eq!(coord.queue_or_claim_signal(tid, 30), SignalClaim::Queued);
+        }
+        assert_eq!(coord.phase(tid), ThreadExecPhase::BetweenCalls);
+        // Queued signal from InCall is retained for delivery while BetweenCalls.
+        assert_eq!(coord.take_pending(tid, !0u64), 1u64 << 29);
+
+        // Sending signal while BetweenCalls claims exclusive DeliveringSignal borrow.
+        match coord.queue_or_claim_signal(tid, 31) {
+            SignalClaim::DeliverNow { sig_mask } => assert_eq!(sig_mask, 1u64 << 30),
+            other => panic!("expected DeliverNow, got {other:?}"),
+        }
+        assert_eq!(coord.phase(tid), ThreadExecPhase::DeliveringSignal);
+
+        // Re-entry must wait until finish_signal_delivery releases the borrow.
+        let coord_reenter = Arc::clone(&coord);
+        let t = std::thread::spawn(move || {
+            let start = Instant::now();
+            coord_reenter.mark_in_call(tid);
+            start.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        coord.finish_signal_delivery(tid);
+        let waited = t.join().unwrap();
+        assert!(waited >= Duration::from_millis(15));
+        assert_eq!(coord.phase(tid), ThreadExecPhase::InCall);
+        coord.mark_between_calls(tid);
+        assert_eq!(coord.phase(tid), ThreadExecPhase::BetweenCalls);
+        coord.mark_exited(tid);
+        assert_eq!(coord.phase(tid), ThreadExecPhase::Exited);
+
+        // wait_for_unblocked_signal wakes immediately when signal arrives.
+        let coord_w = Arc::clone(&coord);
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            coord_w.queue_or_claim_signal(tid, 10);
+        });
+        let got = coord.wait_for_unblocked_signal(tid, !0u64, Duration::from_millis(200));
+        sender.join().unwrap();
+        assert_eq!(got, 1u64 << 9);
+    }
+
+    #[test]
+    fn test_rt_signal_queue_preserves_fifo_values_and_caps_growth() {
+        let mut state = SignalState::new();
+        assert!(state.enqueue_signal(34, 101));
+        assert!(state.enqueue_signal(34, 202));
+        assert!(state.enqueue_signal(34, 303));
+        // Standard signals < 32 coalesce
+        assert!(state.enqueue_signal(signal_nr::SIGUSR1, 1));
+        assert!(state.enqueue_signal(signal_nr::SIGUSR1, 2));
+
+        assert_eq!(state.dequeue_pending_signal(!0u64), Some((34, 101)));
+        assert_ne!(state.pending_mask & (1u64 << 33), 0);
+        assert_eq!(state.dequeue_pending_signal(!0u64), Some((34, 202)));
+        assert_eq!(state.dequeue_pending_signal(!0u64), Some((34, 303)));
+        assert_eq!(state.pending_mask & (1u64 << 33), 0);
+        assert_eq!(state.dequeue_pending_signal(!0u64), Some((signal_nr::SIGUSR1, 0)));
+        assert_eq!(state.dequeue_pending_signal(!0u64), None);
+
+        // Enforce MAX_RT_QUEUE_LEN bound
+        for i in 0..MAX_RT_QUEUE_LEN {
+            assert!(state.enqueue_signal(35, i as i32));
+        }
+        assert!(!state.enqueue_signal(35, 9999));
+
+        assert!(is_default_fatal(signal_nr::SIGSEGV));
+        assert!(!is_default_fatal(17)); // SIGCHLD default is ignore
+    }
+}
+
+// ── Idle-thread (`BETWEEN_CALLS`) signal delivery coordinator ────────────────
+
+/// Execution phase for a guest thread relative to host -> guest `call_native`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadExecPhase {
+    InCall,
+    BetweenCalls,
+    DeliveringSignal,
+    Exited,
+}
+
+/// Outcome of `IdleSignalCoordinator::queue_or_claim_signal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalClaim {
+    /// Target thread is actively inside guest code or already delivering a signal;
+    /// the bit has been recorded in `pending` for consumption on exit / `sigsuspend`.
+    Queued,
+    /// Target thread is idle (`BetweenCalls`); caller exclusively owns
+    /// `DeliveringSignal` and must call `finish_signal_delivery(tid)` when done.
+    DeliverNow { sig_mask: u64 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ThreadSignalSlot {
+    phase: ThreadExecPhase,
+    pending: u64,
+}
+
+impl Default for ThreadSignalSlot {
+    fn default() -> Self {
+        Self {
+            phase: ThreadExecPhase::BetweenCalls,
+            pending: 0,
+        }
+    }
+}
+
+/// Coordinates safe signal delivery to guest threads idling in `BETWEEN_CALLS`
+/// (e.g. Unity/Mono GC threads awaiting `SIGPWR`/`SIGXCPU`) while preventing
+/// concurrent re-entry into `call_native` or thread teardown during delivery.
+pub struct IdleSignalCoordinator {
+    state: std::sync::Mutex<std::collections::HashMap<u32, ThreadSignalSlot>>,
+    cv: std::sync::Condvar,
+}
+
+impl Default for IdleSignalCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IdleSignalCoordinator {
+    pub fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(std::collections::HashMap::new()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn phase(&self, tid: u32) -> ThreadExecPhase {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tid)
+            .map(|s| s.phase)
+            .unwrap_or(ThreadExecPhase::BetweenCalls)
+    }
+
+    /// Waits for any active signal-handler borrow on `tid` to finish.
+    pub fn wait_for_borrow_end(&self, tid: u32) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.get(&tid).is_some_and(|s| s.phase == ThreadExecPhase::DeliveringSignal) {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Marks `tid` as entering guest execution (`InCall`), waiting for any
+    /// in-flight idle signal delivery to complete first.
+    pub fn mark_in_call(&self, tid: u32) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.get(&tid).is_some_and(|s| s.phase == ThreadExecPhase::DeliveringSignal) {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.entry(tid).or_default().phase = ThreadExecPhase::InCall;
+    }
+
+    /// Transitions `tid` back to `BetweenCalls` and returns any pending signal bits.
+    pub fn mark_between_calls(&self, tid: u32) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = guard.entry(tid).or_default();
+        if slot.phase != ThreadExecPhase::Exited {
+            slot.phase = ThreadExecPhase::BetweenCalls;
+        }
+        let pending = slot.pending;
+        self.cv.notify_all();
+        pending
+    }
+
+    /// Waits for any in-flight signal delivery to finish and marks `tid` as exited.
+    pub fn mark_exited(&self, tid: u32) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.get(&tid).is_some_and(|s| s.phase == ThreadExecPhase::DeliveringSignal) {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.entry(tid).or_default().phase = ThreadExecPhase::Exited;
+        self.cv.notify_all();
+    }
+
+    /// Records `sig` (`1..=64`) as pending for `tid`. If `tid` is currently
+    /// `BetweenCalls`, atomically transitions it to `DeliveringSignal`.
+    pub fn queue_or_claim_signal(&self, tid: u32, sig: u32) -> SignalClaim {
+        if sig == 0 || sig > 64 {
+            return SignalClaim::Queued;
+        }
+        let bit = 1u64 << (sig - 1);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = guard.entry(tid).or_default();
+        slot.pending |= bit;
+        self.cv.notify_all();
+        if slot.phase == ThreadExecPhase::BetweenCalls {
+            slot.phase = ThreadExecPhase::DeliveringSignal;
+            let sig_mask = slot.pending;
+            slot.pending = 0;
+            SignalClaim::DeliverNow { sig_mask }
+        } else {
+            SignalClaim::Queued
+        }
+    }
+
+    /// Releases a `DeliveringSignal` borrow acquired via `queue_or_claim_signal`.
+    pub fn finish_signal_delivery(&self, tid: u32) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.get_mut(&tid)
+            && slot.phase == ThreadExecPhase::DeliveringSignal
+        {
+            slot.phase = ThreadExecPhase::BetweenCalls;
+        }
+        self.cv.notify_all();
+    }
+
+    /// Re-attaches signal bits that were claimed but deferred to the caller's execution loop.
+    pub fn requeue_pending(&self, tid: u32, sig_mask: u64) {
+        if sig_mask == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(tid).or_default().pending |= sig_mask;
+        self.cv.notify_all();
+    }
+
+    /// Atomically extracts and clears pending signals allowed by `unblocked_mask`.
+    pub fn take_pending(&self, tid: u32, unblocked_mask: u64) -> u64 {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.get_mut(&tid) {
+            let ready = slot.pending & unblocked_mask;
+            slot.pending &= !ready;
+            ready
+        } else {
+            0
+        }
+    }
+
+    /// Waits up to `timeout` for at least one signal allowed by `unblocked_mask`.
+    pub fn wait_for_unblocked_signal(
+        &self,
+        tid: u32,
+        unblocked_mask: u64,
+        timeout: std::time::Duration,
+    ) -> u64 {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(slot) = guard.get_mut(&tid) {
+                let ready = slot.pending & unblocked_mask;
+                if ready != 0 {
+                    slot.pending &= !ready;
+                    return ready;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return 0;
+            }
+            let (next, _) = self
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+}
+
+/// RAII guard marking a guest thread as `InCall` and restoring `BetweenCalls` on drop.
+pub struct CallPhaseGuard<'a> {
+    coord: &'a IdleSignalCoordinator,
+    tid: u32,
+}
+
+impl<'a> CallPhaseGuard<'a> {
+    pub fn enter(coord: &'a IdleSignalCoordinator, tid: u32) -> Self {
+        coord.mark_in_call(tid);
+        Self { coord, tid }
+    }
+}
+
+impl Drop for CallPhaseGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.coord.mark_between_calls(self.tid);
     }
 }

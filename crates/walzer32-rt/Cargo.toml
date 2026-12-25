@@ -3,6 +3,15 @@ name = "walzer32-rt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "suite_rt_cpu"
+path = "tests/suite_rt_cpu.rs"
+
+[[test]]
+name = "suite_rt_sys"
+path = "tests/suite_rt_sys.rs"
 
 [dependencies]
 walzer32-core = { path = "../walzer32-core" }
@@ -15,7 +24,7 @@ byteorder.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Memory"] }
+windows-sys.workspace = true

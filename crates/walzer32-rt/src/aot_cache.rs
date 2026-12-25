@@ -51,34 +51,9 @@ pub enum AotCacheError {
     Corrupt(String),
 }
 
-/// Precomputed CRC32 IEEE 802.3 lookup table
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if c & 1 != 0 {
-                c = 0xEDB8_8320 ^ (c >> 1);
-            } else {
-                c >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-};
-
 /// Computes standard IEEE 802.3 CRC32 checksum for a slice of bytes
 pub fn calculate_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
+    walzer32_core::calculate_crc32_ieee(data)
 }
 
 /// Computes standard FIPS 180-4 SHA-256 digest
